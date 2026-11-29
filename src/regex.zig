@@ -3014,6 +3014,45 @@ pub fn exec(
     };
     var pos: u32 = start;
     const limit: u32 = if (p.flags.sticky) start else @intCast(input.len);
+    if (first) |fc| {
+        if (!p.flags.sticky and !p.flags.isUnicodeMode()) {
+            while (pos <= limit) {
+                const found = std.mem.indexOfScalarPos(u16, input, pos, fc) orelse {
+                    const skipped: u64 = @as(u64, limit - pos) + 1;
+                    if (steps.* < skipped) {
+                        steps.* = 0;
+                        return error.StepLimit;
+                    }
+                    steps.* -= skipped;
+                    return false;
+                };
+                const skipped: u64 = found - pos;
+                if (skipped > 0) {
+                    if (steps.* < skipped) {
+                        steps.* = 0;
+                        return error.StepLimit;
+                    }
+                    steps.* -= skipped;
+                }
+                pos = @intCast(found);
+                if (try matcher.runAt(pos)) |end_idx| {
+                    captures[0] = .{ .start = pos, .end = end_idx };
+                    for (0..p.capture_count) |i| {
+                        const s = matcher.caps[i * 2];
+                        const e = matcher.caps[i * 2 + 1];
+                        if (s != unset_pos and e != unset_pos) {
+                            captures[i + 1] = .{ .start = s, .end = e };
+                        } else {
+                            captures[i + 1] = null;
+                        }
+                    }
+                    return true;
+                }
+                pos += 1;
+            }
+            return false;
+        }
+    }
     while (pos <= limit) {
         if (first != null and (pos >= input.len or input[pos] != first.?)) {
             try matcher.chargeStep();

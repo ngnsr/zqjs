@@ -553,7 +553,10 @@ pub fn typeOf(rt: *Runtime, v: Value) Error!Value {
 // ------------------------------------------------------------ Bitwise / ToInt32 / ToUint32
 
 pub fn toUint32(n: f64) u32 {
-    if (!std.math.isFinite(n) or n == 0.0) return 0;
+    // Fast path for values already in u32 or i32 range: avoids libm `fmod` on every bitwise op and Math.imul.
+    if (n >= 0.0 and n < 4294967296.0) return @intFromFloat(@trunc(n));
+    if (n >= -2147483648.0 and n < 0.0) return @bitCast(@as(i32, @intFromFloat(@trunc(n))));
+    if (!std.math.isFinite(n)) return 0;
     const rem = @mod(@trunc(n), 4294967296.0);
     return @intFromFloat(rem);
 }

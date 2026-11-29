@@ -201,6 +201,11 @@ pub const Realm = struct {
     /// RegExp protocol property names, interned on first use (`regexp.key`) and rooted here,
     /// so `replace`/`exec` don't re-hash "lastIndex", "flags", ... on every call.
     regexp_names: [std.enums.values(regexp.Name).len]?*heap_mod.String = @splat(null),
+    /// Snapshot of `regexp_prototype.dict_version` and fixed dict slots for `exec` / `[Symbol.replace]`
+    /// captured at realm init so `regexpSymReplace` can detect an unmodified `RegExp.prototype` in O(1).
+    regexp_proto_clean_version: u32 = 0,
+    regexp_exec_slot: u32 = 0,
+    regexp_sym_replace_slot: u32 = 0,
     /// "prototype", interned on first use (`prototypeKey`) and rooted here: every `new` reads it.
     prototype_name: ?*heap_mod.String = null,
     math: *Object,

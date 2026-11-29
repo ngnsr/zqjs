@@ -1170,7 +1170,8 @@ pub const Vm = struct {
                     rt.collect();
                 }
                 try cache.ensurePush(vm);
-                const o = try rt.heap.newObject((try builtins.realm(rt)).object_prototype);
+                const r = builtins.realmIfInit(rt) orelse try builtins.realm(rt);
+                const o = try rt.heap.newObject(r.object_prototype);
                 try cache.push(vm, Value.fromObject(o));
             },
             .new_array => {
@@ -1274,7 +1275,12 @@ pub const Vm = struct {
                         }
                     }
                 }
-                try object.define(rt, o.asObject(), try vm.nameKey(cache.operand(0)), v);
+                const name_idx = cache.operand(0);
+                if (name_idx >= p.name_atoms.len or !fastDefineProp(rt, o.asObject(), p.name_atoms[name_idx], v)) {
+                    @branchHint(.cold);
+                    cache.syncSp(vm);
+                    try object.define(rt, o.asObject(), try vm.nameKey(name_idx), v);
+                }
                 try cache.drop(vm, 1);
             },
             .define_elem => {
@@ -3962,6 +3968,19 @@ noinline fn populateSetPropIc(rt: *Runtime, p: *const Proto, pc: u32, base: Valu
             .kind = 4,
         });
     }
+}
+
+noinline fn fastDefineProp(rt: *Runtime, o: *heap.Object, atom: *heap.String, val: Value) bool {
+    if (o.kind != .ordinary or o.builtin != null or o.props != .shaped or !o.extensible) return false;
+    o.obj.checkLive();
+    const parent = o.props.shaped.shape orelse (rt.heap.root_shape orelse return false);
+    const next_sh = parent.findTransition(heap.PropKey.fromAtom(atom), .default) orelse return false;
+    if (next_sh.slot >= heap.INLINE_SLOTS) return false;
+    o.props.setShapedSlot(next_sh.slot, val);
+    o.props.shaped.shape = next_sh;
+    rt.heap.barrierObj(&o.obj, &atom.obj);
+    rt.heap.barrier(&o.obj, null, val);
+    return true;
 }
 
 /// `str.charCodeAt(i)` on a string primitive with an in-range integer index; anything else

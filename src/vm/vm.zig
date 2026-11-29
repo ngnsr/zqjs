@@ -1745,6 +1745,53 @@ pub const Vm = struct {
                     const c = callee_v.asClosure();
                     if (c.impl == .vm) {
                         const callee_proto: *const Proto = @ptrCast(@alignCast(c.impl.vm.proto));
+                        const arity = callee_proto.fast_call_arity;
+                        if (!build_options.stack_stress and !is_method and arity <= 2 and argc >= arity) {
+                            const frames_len = vm.frames.items.len;
+                            const locals_base = vm.locals_len;
+                            const sp = cache.sp;
+                            const max_stack = callee_proto.max_stack;
+                            const new_reserved = vm.reserved + arity + max_stack;
+                            const stack_end = @max(vm.frames.items[frames_len - 1].stack_end, sp + max_stack);
+                            if (frames_len < vm.frame_limit and
+                                frames_len < vm.frames.capacity and
+                                new_reserved <= rt.limits.max_stack_slots and
+                                @as(usize, locals_base) + arity <= vm.locals.len and
+                                @as(usize, stack_end) <= vm.stack.len)
+                            {
+                                c.obj.checkLive();
+                                if (arity >= 1) vm.locals[locals_base] = Slot.fromValue(vm.stack[args]);
+                                if (arity == 2) vm.locals[locals_base + 1] = Slot.fromValue(vm.stack[args + 1]);
+                                vm.frames.appendAssumeCapacity(.{
+                                    .proto = callee_proto,
+                                    .closure = c,
+                                    .return_pc = next,
+                                    .locals_base = locals_base,
+                                    .stack_base = sp,
+                                    .result_index = base,
+                                    .this_opt = if (callee_proto.is_strict) OptValue.some(.undefined) else .none,
+                                    .stack_end = stack_end,
+                                    .args_start = args,
+                                    .argc = argc,
+                                    .is_construct = false,
+                                    .is_super_call = false,
+                                    .construct_instance = null,
+                                });
+                                vm.locals_len = locals_base + arity;
+                                vm.reserved = new_reserved;
+                                cache.* = .{
+                                    .p = callee_proto,
+                                    .code_ptr = callee_proto.code.ptr,
+                                    .code_len = @intCast(callee_proto.code.len),
+                                    .pc = 0,
+                                    .sp = sp,
+                                    .stack_base = sp,
+                                    .stack_limit = sp + max_stack,
+                                    .locals_base = locals_base,
+                                };
+                                return; // pc is the callee's 0
+                            }
+                        }
                         if (!callee_proto.is_async and !callee_proto.is_class_constructor) {
                             const locals_base = vm.locals_len;
                             vm.sp = cache.sp;

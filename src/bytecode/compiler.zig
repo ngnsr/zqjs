@@ -387,18 +387,29 @@ const Compiler = struct {
         // Ownership of names and nested Protos has moved: don't free them twice.
         c.names.clearRetainingCapacity();
         c.functions.clearRetainingCapacity();
+        const is_arrow = if (f) |func| func.is_arrow else false;
+        const is_async = if (f) |func| func.is_async or func.is_generator else c.s.options.top_level_await;
+        const is_class_constructor = if (f) |func| func.is_class_constructor else false;
+        const slot_count = info.slot_count + c.max_temp;
+        const new_target_slot = if (f != null and !f.?.is_arrow and info.new_target_binding != null) c.slotOf(info.new_target_binding.?) else null;
+        const fast_call_arity: u8 = if (!is_async and !is_class_constructor and !is_arrow and info.param_slot == 0 and new_target_slot == null and info.param_count == slot_count and slot_count <= 2)
+            @intCast(slot_count)
+        else
+            255;
+
         return .{
             .kind = kind,
-            .is_arrow = if (f) |func| func.is_arrow else false,
-            .is_async = if (f) |func| func.is_async or func.is_generator else c.s.options.top_level_await,
+            .is_arrow = is_arrow,
+            .is_async = is_async,
             .is_generator = if (f) |func| func.is_generator else false,
             .is_async_generator = if (f) |func| func.is_async and func.is_generator else false,
             .is_method = if (f) |func| func.is_method else false,
-            .is_class_constructor = if (f) |func| func.is_class_constructor else false,
+            .is_class_constructor = is_class_constructor,
             .is_strict = if (f) |func| func.is_strict else c.s.script_strict,
             .has_mapped_arguments = if (f) |func| (!func.is_strict and !func.is_arrow and info.is_simple_params) else false,
             .has_super_ctor = if (f) |func| func.has_super_ctor else false,
             .has_home_object = if (f) |func| func.has_home_object else false,
+            .fast_call_arity = fast_call_arity,
             .length = if (f) |func| func.length else 0,
             .name = name_copy,
             .inferred_name = inferred_copy,
@@ -406,13 +417,13 @@ const Compiler = struct {
             .consts = consts,
             .names = names,
             .name_atoms = name_atoms,
-            .slot_count = info.slot_count + c.max_temp,
+            .slot_count = slot_count,
             .max_stack = c.max_stack,
             .param_count = info.param_count,
             .param_slot = info.param_slot,
             .this_slot = if (f != null and !f.?.is_arrow and info.this_binding != null) c.slotOf(info.this_binding.?) else null,
             .lexical_this_capture = info.lexical_this_capture,
-            .new_target_slot = if (f != null and !f.?.is_arrow and info.new_target_binding != null) c.slotOf(info.new_target_binding.?) else null,
+            .new_target_slot = new_target_slot,
             .captures = captures,
             .functions = functions,
             .handlers = handlers,

@@ -367,9 +367,9 @@ fn cloneTypedArray(ctx: *CloneContext, src: *Object) Error!*Object {
     const s1 = try ctx.pushRoot(Value.fromObject(cloned_ab));
     defer ctx.popRoots(s1);
 
-    const vr = try builtins.viewsRealm(rt);
+    const proto = try builtins.typedArrayPrototype(rt, ta.kind);
     const dst = try rt.heap.newTypedArray(
-        vr.typed_array_prototypes[@backingInt(ta.kind)],
+        proto,
         cloned_ab,
         ta.kind,
         ta.byte_offset,

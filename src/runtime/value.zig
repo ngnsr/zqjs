@@ -326,6 +326,7 @@ pub const Native = struct {
         uint16_array,
         int32_array,
         uint32_array,
+        float16_array,
         float32_array,
         float64_array,
         bigint64_array,

@@ -720,6 +720,7 @@ pub const TypedArrayKind = enum(u8) {
     uint16,
     int32,
     uint32,
+    float16,
     float32,
     float64,
     bigint64,
@@ -732,7 +733,7 @@ pub const TypedArrayKind = enum(u8) {
     pub fn bytesPerElement(k: TypedArrayKind) usize {
         return switch (k) {
             .int8, .uint8, .uint8_clamped => 1,
-            .int16, .uint16 => 2,
+            .int16, .uint16, .float16 => 2,
             .int32, .uint32, .float32 => 4,
             .float64, .bigint64, .biguint64 => 8,
         };
@@ -747,6 +748,7 @@ pub const TypedArrayKind = enum(u8) {
             .uint16 => "Uint16Array",
             .int32 => "Int32Array",
             .uint32 => "Uint32Array",
+            .float16 => "Float16Array",
             .float32 => "Float32Array",
             .float64 => "Float64Array",
             .bigint64 => "BigInt64Array",

@@ -18,6 +18,35 @@ const array_builtins = @import("array.zig");
 const function_error = @import("function_error.zig");
 const proxy_reflect = @import("proxy_reflect.zig");
 
+const ta_proto_builtins = [_]?names.Builtin{
+    .int8_array_prototype,
+    .uint8_array_prototype,
+    .uint8_clamped_array_prototype,
+    .int16_array_prototype,
+    .uint16_array_prototype,
+    .int32_array_prototype,
+    .uint32_array_prototype,
+    null,
+    .float32_array_prototype,
+    .float64_array_prototype,
+    .bigint64_array_prototype,
+    .biguint64_array_prototype,
+};
+const ta_ctor_builtins = [_]?names.Builtin{
+    .int8_array_constructor,
+    .uint8_array_constructor,
+    .uint8_clamped_array_constructor,
+    .int16_array_constructor,
+    .uint16_array_constructor,
+    .int32_array_constructor,
+    .uint32_array_constructor,
+    null,
+    .float32_array_constructor,
+    .float64_array_constructor,
+    .bigint64_array_constructor,
+    .biguint64_array_constructor,
+};
+
 pub fn viewsRealm(rt: *Runtime) Error!*const builtins.ViewsRealm {
     _ = try builtins.realm(rt);
     const r = &rt.realm.?;
@@ -30,42 +59,86 @@ pub fn viewsRealm(rt: *Runtime) Error!*const builtins.ViewsRealm {
         .data_view_namespace = try common.builtin(h, null, .data_view_constructor),
         .typed_array_prototype = try common.builtin(h, r.object_prototype, .typed_array_prototype),
         .typed_array_namespace = try common.builtin(h, null, .typed_array_constructor),
-        .typed_array_prototypes = undefined,
-        .typed_array_namespaces = undefined,
     };
-    const ta_proto_builtins = [_]names.Builtin{
-        .int8_array_prototype,
-        .uint8_array_prototype,
-        .uint8_clamped_array_prototype,
-        .int16_array_prototype,
-        .uint16_array_prototype,
-        .int32_array_prototype,
-        .uint32_array_prototype,
-        .float32_array_prototype,
-        .float64_array_prototype,
-        .bigint64_array_prototype,
-        .biguint64_array_prototype,
-    };
-    const ta_ctor_builtins = [_]names.Builtin{
-        .int8_array_constructor,
-        .uint8_array_constructor,
-        .uint8_clamped_array_constructor,
-        .int16_array_constructor,
-        .uint16_array_constructor,
-        .int32_array_constructor,
-        .uint32_array_constructor,
-        .float32_array_constructor,
-        .float64_array_constructor,
-        .bigint64_array_constructor,
-        .biguint64_array_constructor,
-    };
-    for (0..11) |i| {
-        v.typed_array_prototypes[i] = try common.builtin(h, v.typed_array_prototype, ta_proto_builtins[i]);
-        v.typed_array_namespaces[i] = try common.builtin(h, null, ta_ctor_builtins[i]);
-    }
     try initArrayBufferAndViews(rt, r, &v);
     r.views = v;
     return &r.views.?;
+}
+
+fn ensureTypedArrayKind(rt: *Runtime, kind: heap_mod.TypedArrayKind) Error!void {
+    _ = try viewsRealm(rt);
+    const v = &rt.realm.?.views.?;
+    const i: usize = @backingInt(kind);
+    if (v.typed_array_prototypes[i] != null) return;
+
+    const h = &rt.heap;
+    const proto = if (ta_proto_builtins[i]) |b|
+        try common.builtin(h, v.typed_array_prototype, b)
+    else
+        try h.newObject(v.typed_array_prototype);
+    var root_buf = [_]Value{ Value.fromObject(proto), .undefined };
+    var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
+    try roots.register(rt);
+    defer roots.unregister(rt);
+
+    const ns = if (ta_ctor_builtins[i]) |b|
+        try common.builtin(h, null, b)
+    else
+        try h.newObject(null);
+    root_buf[1] = Value.fromObject(ns);
+
+    const bpe_val: Value = Value.fromNumber(@floatFromInt(kind.bytesPerElement()));
+    const bpe_atom = try h.internAscii("BYTES_PER_ELEMENT");
+    const proto_atom = try h.internAscii("prototype");
+    const ctor_atom = try h.internAscii("constructor");
+
+    try h.defineProperty(ns, proto_atom, .{
+        .value = Value.fromObject(proto),
+        .enumerable = false,
+        .writable = false,
+        .configurable = false,
+    });
+    try h.defineProperty(ns, bpe_atom, .{
+        .value = bpe_val,
+        .enumerable = false,
+        .writable = false,
+        .configurable = false,
+    });
+    try h.defineProperty(proto, ctor_atom, .{
+        .value = Value.fromNative(&builtins.typed_array_ctors[i]),
+        .enumerable = false,
+        .writable = true,
+        .configurable = true,
+    });
+    try h.defineProperty(proto, bpe_atom, .{
+        .value = bpe_val,
+        .enumerable = false,
+        .writable = false,
+        .configurable = false,
+    });
+
+    if (kind == .uint8) {
+        // Uint8Array-only Base64 and Hex methods (ES2026)
+        try common.method(rt, ns, "fromBase64", &u8_from_base64);
+        try common.method(rt, ns, "fromHex", &u8_from_hex);
+        try common.method(rt, proto, "toBase64", &u8_to_base64);
+        try common.method(rt, proto, "toHex", &u8_to_hex);
+        try common.method(rt, proto, "setFromBase64", &u8_set_from_base64);
+        try common.method(rt, proto, "setFromHex", &u8_set_from_hex);
+    }
+
+    v.typed_array_prototypes[i] = proto;
+    v.typed_array_namespaces[i] = ns;
+}
+
+pub fn typedArrayPrototype(rt: *Runtime, kind: heap_mod.TypedArrayKind) Error!*Object {
+    try ensureTypedArrayKind(rt, kind);
+    return rt.realm.?.views.?.typed_array_prototypes[@backingInt(kind)].?;
+}
+
+pub fn typedArrayNamespace(rt: *Runtime, kind: heap_mod.TypedArrayKind) Error!*Object {
+    try ensureTypedArrayKind(rt, kind);
+    return rt.realm.?.views.?.typed_array_namespaces[@backingInt(kind)].?;
 }
 
 fn initArrayBufferAndViews(rt: *Runtime, r: *const builtins.Realm, v: *builtins.ViewsRealm) Error!void {
@@ -169,52 +242,6 @@ fn initArrayBufferAndViews(rt: *Runtime, r: *const builtins.Realm, v: *builtins.
     try common.method(rt, v.typed_array_prototype, "values", &ta_values);
     try common.method(rt, v.typed_array_prototype, "entries", &ta_entries);
     try common.symbolMethod(rt, v.typed_array_prototype, r.sym_iterator, &ta_values);
-
-    // 11 concrete TypedArray constructors & prototypes
-    const bpe_atom = try rt.heap.internAscii("BYTES_PER_ELEMENT");
-    const proto_atom = try rt.heap.internAscii("prototype");
-    const ctor_atom = try rt.heap.internAscii("constructor");
-    for (0..11) |i| {
-        const kind: heap_mod.TypedArrayKind = @fromBackingInt(@intCast(i));
-        const bpe_val: Value = Value.fromNumber(@floatFromInt(kind.bytesPerElement()));
-        const ns = v.typed_array_namespaces[i];
-        const proto = v.typed_array_prototypes[i];
-        try rt.heap.defineProperty(ns, proto_atom, .{
-            .value = Value.fromObject(proto),
-            .enumerable = false,
-            .writable = false,
-            .configurable = false,
-        });
-        try rt.heap.defineProperty(ns, bpe_atom, .{
-            .value = bpe_val,
-            .enumerable = false,
-            .writable = false,
-            .configurable = false,
-        });
-        try rt.heap.defineProperty(proto, ctor_atom, .{
-            .value = Value.fromNative(&builtins.typed_array_ctors[i]),
-            .enumerable = false,
-            .writable = true,
-            .configurable = true,
-        });
-        try rt.heap.defineProperty(proto, bpe_atom, .{
-            .value = bpe_val,
-            .enumerable = false,
-            .writable = false,
-            .configurable = false,
-        });
-    }
-
-    // Uint8Array-only Base64 and Hex methods (ES2026)
-    const uint8_idx = @backingInt(heap_mod.TypedArrayKind.uint8);
-    const uint8_ns = v.typed_array_namespaces[uint8_idx];
-    const uint8_proto = v.typed_array_prototypes[uint8_idx];
-    try common.method(rt, uint8_ns, "fromBase64", &u8_from_base64);
-    try common.method(rt, uint8_ns, "fromHex", &u8_from_hex);
-    try common.method(rt, uint8_proto, "toBase64", &u8_to_base64);
-    try common.method(rt, uint8_proto, "toHex", &u8_to_hex);
-    try common.method(rt, uint8_proto, "setFromBase64", &u8_set_from_base64);
-    try common.method(rt, uint8_proto, "setFromHex", &u8_set_from_hex);
 }
 
 fn toIndex(rt: *Runtime, v: Value) Error!usize {
@@ -698,6 +725,10 @@ pub fn typedArrayConstructUint32(rt: *Runtime, args: []const Value) Error!Value 
     return typedArrayConstructKind(rt, .uint32, args);
 }
 
+pub fn typedArrayConstructFloat16(rt: *Runtime, args: []const Value) Error!Value {
+    return typedArrayConstructKind(rt, .float16, args);
+}
+
 pub fn typedArrayConstructFloat32(rt: *Runtime, args: []const Value) Error!Value {
     return typedArrayConstructKind(rt, .float32, args);
 }
@@ -716,6 +747,7 @@ pub fn typedArrayConstructBigUint64(rt: *Runtime, args: []const Value) Error!Val
 
 fn allocateTypedArray(rt: *Runtime, kind: heap_mod.TypedArrayKind, len: usize) Error!*Object {
     const vr = try viewsRealm(rt);
+    const proto = try typedArrayPrototype(rt, kind);
     const bpe = kind.bytesPerElement();
     const byte_len = std.math.mul(usize, len, bpe) catch return rt.throw(.RangeError, &.{.{ .ascii = "Invalid typed array length" }});
     const ab = try rt.heap.newArrayBuffer(vr.array_buffer_prototype, byte_len);
@@ -723,7 +755,7 @@ fn allocateTypedArray(rt: *Runtime, kind: heap_mod.TypedArrayKind, len: usize) E
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
-    return rt.heap.newTypedArray(vr.typed_array_prototypes[@backingInt(kind)], ab, kind, 0, len);
+    return rt.heap.newTypedArray(proto, ab, kind, 0, len);
 }
 
 fn collectIterableToArray(rt: *Runtime, source: Value, method_fn: Value) Error!*Object {
@@ -762,8 +794,7 @@ fn collectIterableToArray(rt: *Runtime, source: Value, method_fn: Value) Error!*
 
 fn typedArrayConstructKind(rt: *Runtime, kind: heap_mod.TypedArrayKind, args: []const Value) Error!Value {
     const r = try builtins.realm(rt);
-    const vr = try viewsRealm(rt);
-    const proto = vr.typed_array_prototypes[@backingInt(kind)];
+    const proto = try typedArrayPrototype(rt, kind);
     if (args.len == 0) {
         return Value.fromObject(try allocateTypedArray(rt, kind, 0));
     }

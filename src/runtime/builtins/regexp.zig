@@ -19,7 +19,8 @@ const common = @import("common.zig");
 pub const Name = enum { lastIndex, exec, flags, hasIndices, global, ignoreCase, multiline, dotAll, unicode, unicodeSets, sticky };
 
 /// The property key for `n`, interned once per realm instead of on every call. The realm is
-/// otherwise immutable after creation; this name cache is the one field filled in later.
+/// otherwise immutable after creation; its name caches (these and `prototype_name`) are the
+/// fields filled in later.
 fn key(rt: *Runtime, comptime n: Name) Error!object.Key {
     _ = try builtins.realm(rt);
     const slot = &rt.realm.?.regexp_names[@backingInt(n)];

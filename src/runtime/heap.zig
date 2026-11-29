@@ -579,45 +579,31 @@ pub fn sameValueZero(a: Value, b: Value) bool {
     return false;
 }
 
+/// SameValueZero-consistent key hash for `OrderedTable`. Fixed-size keys (numbers, pointers) get
+/// one integer mix instead of a streamed Wyhash: Map/Set with number keys hash on every get/set.
 pub fn hashValue(v: Value) u64 {
-    var hasher = std.hash.Wyhash.init(0);
-    const tag: u8 = @backingInt(v.tag());
-    hasher.update(&.{tag});
-    switch (v.unpack()) {
-        .undefined, .null => {},
-        .boolean => |b| hasher.update(&.{@intFromBool(b)}),
-        .number => |n| {
-            const bits: u64 = if (std.math.isNan(n))
-                0x7ff8_0000_0000_0000
-            else if (n == 0)
-                0
-            else
-                @bitCast(n);
-            hasher.update(std.mem.asBytes(&bits));
-        },
-        .string => |s| hasher.update(std.mem.sliceAsBytes(s.units)),
-        .bigint => |b| {
-            hasher.update(&.{@intFromBool(b.negative)});
-            hasher.update(std.mem.sliceAsBytes(b.limbs));
-        },
-        .symbol => |s| {
-            const p: usize = @intFromPtr(s);
-            hasher.update(std.mem.asBytes(&p));
-        },
-        .native => |n| {
-            const p: usize = @intFromPtr(n);
-            hasher.update(std.mem.asBytes(&p));
-        },
-        .closure => |c| {
-            const p: usize = @intFromPtr(c);
-            hasher.update(std.mem.asBytes(&p));
-        },
-        .object => |o| {
-            const p: usize = @intFromPtr(o);
-            hasher.update(std.mem.asBytes(&p));
-        },
-    }
-    return hasher.final();
+    const tag: u64 = @backingInt(v.tag());
+    const bits: u64 = switch (v.unpack()) {
+        .undefined, .null => 0,
+        .boolean => |b| @intFromBool(b),
+        .number => |n| if (std.math.isNan(n))
+            0x7ff8_0000_0000_0000
+        else if (n == 0)
+            0
+        else
+            @bitCast(n),
+        .string => |s| return std.hash.Wyhash.hash(tag, std.mem.sliceAsBytes(s.units)),
+        .bigint => |b| return std.hash.Wyhash.hash(tag | @as(u64, @intFromBool(b.negative)) << 8, std.mem.sliceAsBytes(b.limbs)),
+        .symbol => |s| @intFromPtr(s),
+        .native => |n| @intFromPtr(n),
+        .closure => |c| @intFromPtr(c),
+        .object => |o| @intFromPtr(o),
+    };
+    // splitmix64's finalizer: every input bit reaches every output bit.
+    var x = bits ^ (tag *% 0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)) *% 0xbf58_476d_1ce4_e5b9;
+    x = (x ^ (x >> 27)) *% 0x94d0_49bb_1331_11eb;
+    return x ^ (x >> 31);
 }
 
 pub const IteratorKind = enum {

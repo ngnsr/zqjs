@@ -726,20 +726,31 @@ const Compiler = struct {
         return slot < 64 and (c.init_slots & (@as(u64, 1) << @intCast(slot))) != 0;
     }
 
-    /// True if `e` is a side-effect-free, non-allocating expression that cannot read any binding in `pending_slots`.
+    /// True if `e` is a non-allocating expression that cannot observe any non-captured local
+    /// binding in `pending_slots` (before its initializer runs). Allocating forms (`call`,
+    /// `new_call`, `array`, `object`) are excluded so loop-body slots don't keep the previous
+    /// iteration's heap object rooted across the next iteration's allocation.
     fn isPureNoPendingTdz(c: *const Compiler, e: *const ast.Expr, pending_slots: u64) bool {
         return switch (e.data) {
-            .number, .string, .boolean, .null, .bigint => true,
+            .number, .string, .boolean, .null, .bigint, .this => true,
             .identifier => |ref| switch (c.s.res.refs[ref.id]) {
                 .local => |b| blk: {
-                    if (c.binding(b).captured) break :blk false;
+                    if (c.binding(b).captured) break :blk true;
                     const sl = c.slotOf(b);
-                    break :blk sl < 64 and (pending_slots & (@as(u64, 1) << @intCast(sl))) == 0;
+                    break :blk sl >= 64 or (pending_slots & (@as(u64, 1) << @intCast(sl))) == 0;
                 },
+                .global, .capture => true,
                 else => false,
             },
             .unary => |u| u.op != .typeof and c.isPureNoPendingTdz(u.operand, pending_slots),
             .binary => |b| c.isPureNoPendingTdz(b.lhs, pending_slots) and c.isPureNoPendingTdz(b.rhs, pending_slots),
+            .conditional => |cond| c.isPureNoPendingTdz(cond.cond, pending_slots) and
+                c.isPureNoPendingTdz(cond.then_expr, pending_slots) and
+                c.isPureNoPendingTdz(cond.else_expr, pending_slots),
+            .member => |m| c.isPureNoPendingTdz(m.object, pending_slots) and switch (m.key) {
+                .computed => |k| c.isPureNoPendingTdz(k, pending_slots),
+                else => true,
+            },
             else => false,
         };
     }
@@ -2621,15 +2632,28 @@ const Compiler = struct {
         c.span = e.span;
         defer c.span = saved_span;
         switch (e.data) {
-            .update => |u| if (u.target == .ref) {
-                const ref = u.target.ref;
-                if (c.s.res.refs[ref.id] == .local) {
-                    const b = c.s.res.refs[ref.id].local;
-                    if (!c.binding(b).captured and c.binding(b).kind != .@"const") {
-                        try c.emit(if (u.op == .inc) .inc_local else .dec_local, &.{ c.slotOf(b), try c.name(ref.name) });
-                        return;
+            .update => |u| switch (u.target) {
+                .ref => |ref| {
+                    if (c.s.res.refs[ref.id] == .local) {
+                        const b = c.s.res.refs[ref.id].local;
+                        if (!c.binding(b).captured and c.binding(b).kind != .@"const") {
+                            try c.emit(if (u.op == .inc) .inc_local else .dec_local, &.{ c.slotOf(b), try c.name(ref.name) });
+                            return;
+                        }
                     }
-                }
+                },
+                .member => |m| if (!m.is_private and m.key == .name) {
+                    // Statement-position `o.p++` / `o.p--` discards the result, so postfix
+                    // needs no `dup`/`rot3`/`pop` and can finish with `set_prop_pop`.
+                    try c.expr(m.object);
+                    try c.emit(.dup, &.{});
+                    try c.emitMemberGet(m, m.key.name);
+                    try c.emit(.to_numeric, &.{});
+                    try c.emit(if (u.op == .inc) .inc else .dec, &.{});
+                    try c.emit(.set_prop_pop, &.{try c.name(m.key.name)});
+                    return;
+                },
+                else => {},
             },
             .assign => |a| if (a.op == .plain) switch (a.target) {
                 .ref => |ref| if (c.s.res.refs[ref.id] == .local) {

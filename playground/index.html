@@ -443,6 +443,22 @@
       background: var(--accent);
       opacity: 0.5;
     }
+    /* Highlight-on-yank: one box per yanked line, held briefly, then faded. */
+    .vim-yank {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      pointer-events: none;
+    }
+    .vim-yank > div {
+      position: absolute;
+      background: var(--accent);
+      opacity: 0.35;
+    }
+    .vim-yank.fade { opacity: 0; transition: opacity 200ms ease-out; }
+    @media (prefers-reduced-motion: reduce) {
+      .vim-yank.fade { transition: none; }
+    }
     .vim-mode {
       margin-left: 10px;
       color: var(--accent);
@@ -736,6 +752,7 @@
         <div class="editor-wrap">
           <pre class="gutter" id="gutter" aria-hidden="true">1</pre>
           <div class="editor-stack" id="editor-stack">
+            <div class="vim-yank" id="vim-yank"></div>
             <div class="vim-cursor" id="vim-cursor" hidden></div>
             <pre class="editor-highlight" id="editor-highlight" aria-hidden="true"></pre>
             <textarea id="editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="JavaScript source"></textarea>
@@ -2126,7 +2143,10 @@ while (true) {
         let { from, to } = r;
         const lw = Boolean(r.linewise);
         s.reg = { text: t.slice(from, to) + (lw ? "\n" : ""), linewise: lw };
-        if (op === "y") return put(lw && ls(t, ed.selectionStart) === from ? ed.selectionStart : from);
+        if (op === "y") {
+          host.yanked?.(from, to); // the page flashes the range (highlight-on-yank)
+          return put(lw && ls(t, ed.selectionStart) === from ? ed.selectionStart : from);
+        }
         if (op === ">" || op === "<") {
           const L = ls(t, from), E = le(t, to);
           const block = t.slice(L, E).split("\n")
@@ -2231,7 +2251,7 @@ while (true) {
         leaveInsert();
       }
 
-      const ALIAS = { x: "dl", X: "dh", s: "cl", S: "cc", D: "d$", C: "c$" };
+      const ALIAS = { x: "dl", X: "dh", s: "cl", S: "cc", D: "d$", C: "c$", Y: "yy" };
       function exec(c) {
         if (visual()) return visualCmd(c);
         const t = ed.value, p = clamp(t, ed.selectionStart), { n, k } = c;
@@ -2546,20 +2566,49 @@ while (true) {
       ["a|b", "i<Esc>", "|ab"],
     ];
 
+    // [before, keys, after]: `[…]` marks the last range reported as yanked (none: no brackets).
+    const VIM_YANK_CHECKS = [
+      ["foo b|ar baz", "yiw", "foo [bar] baz"],
+      ["foo b|ar baz", "yaw", "foo [bar ]baz"],
+      ["foo |bar baz", "yw", "foo [bar ]baz"],
+      ["foo |bar baz", "y$", "foo [bar baz]"],
+      ['x = "a|b";', 'yi"', 'x = "[ab]";'],
+      ["a\nb|c\nd", "yy", "a\n[bc]\nd"],
+      ["a\nb|c\nd", "Y", "a\n[bc]\nd"],
+      ["|a\nb\nc", "2yy", "[a\nb]\nc"],
+      ["|a\nb\nc", "yj", "[a\nb]\nc"],
+      ["foo |bar", "vly", "foo [ba]r"],
+      ["a\n|b\nc", "Vjy", "a\n[b\nc]"],
+      ["foo |bar baz", "yiwwyiw", "foo bar [baz]"],
+      ["|abc", "dd", ""],
+      ["|abc", "x", "bc"],
+      ["|abc", "cwX<Esc>", "X"],
+      ["|ab\ncd", "vjd", "d"],
+    ];
+
     function vimSelfCheck(makeHost = vimMockHost) {
       const bad = [];
-      for (const [before, keys, after] of VIM_CHECKS) {
+      const run = (before, keys) => {
         const host = makeHost(before.replace("|", ""), before.indexOf("|"));
-        const vim = createVim(host);
+        let yank = null;
+        const vim = createVim({ ...host, yanked: (from, to) => { yank = [from, to]; } });
         for (const tok of keys.match(/<[^>]+>|[\s\S]/g)) {
           const k = { "<Esc>": "Escape", "<C-r>": "C-r" }[tok] || tok;
           if (!vim.key(k)) host.edit(k, host.el.selectionStart, host.el.selectionEnd);
         }
-        const t = host.el.value, p = vim.cursor();
+        return { t: host.el.value, p: vim.cursor(), mode: vim.state.mode, yank };
+      };
+      for (const [before, keys, after] of VIM_CHECKS) {
+        const { t, p, mode } = run(before, keys);
         const got = t.slice(0, p) + "|" + t.slice(p);
-        if (got !== after || vim.state.mode !== "normal") bad.push(`${JSON.stringify(before)} ${keys} → ${JSON.stringify(got)} (${vim.state.mode}), want ${JSON.stringify(after)}`);
+        if (got !== after || mode !== "normal") bad.push(`${JSON.stringify(before)} ${keys} → ${JSON.stringify(got)} (${mode}), want ${JSON.stringify(after)}`);
       }
-      return bad.length ? bad : `vim self-check: ${VIM_CHECKS.length} ok`;
+      for (const [before, keys, after] of VIM_YANK_CHECKS) {
+        const { t, yank } = run(before, keys);
+        const got = yank ? `${t.slice(0, yank[0])}[${t.slice(...yank)}]${t.slice(yank[1])}` : t;
+        if (got !== after) bad.push(`${JSON.stringify(before)} ${keys} yanked ${JSON.stringify(got)}, want ${JSON.stringify(after)}`);
+      }
+      return bad.length ? bad : `vim self-check: ${VIM_CHECKS.length + VIM_YANK_CHECKS.length} ok`;
     }
     // vim:end
 
@@ -2569,12 +2618,53 @@ while (true) {
     const vimToggle = document.getElementById("vim-toggle");
     const vimModeEl = document.getElementById("vim-mode");
     const vimCursor = document.getElementById("vim-cursor");
+    const vimYank = document.getElementById("vim-yank");
     const vimDomHost = {
       el: editor,
       edit: insertText,
       undo: () => (editor.focus(), document.execCommand("undo")),
       redo: () => (editor.focus(), document.execCommand("redo")),
+      yanked: flashYank,
     };
+    let yankRange = null;
+    let yankTimer = 0;
+
+    // Boxes in view coordinates, so scrolling redraws them rather than leaving them behind.
+    function drawYank() {
+      vimYank.textContent = "";
+      if (!yankRange) return;
+      const [from, to] = yankRange, t = editor.value;
+      const { top, left, lineH, charW } = caretPixel(from);
+      const col0 = left - (from - t.slice(0, from).lastIndexOf("\n") - 1) * charW;
+      let y = top - lineH - 2, x = left;
+      for (const line of t.slice(from, to).split("\n")) {
+        if (y > editor.clientHeight) break;
+        if (y > -lineH) {
+          const box = document.createElement("div");
+          box.style.cssText = `top:${y}px;left:${x}px;width:${Math.max(line.length, 1) * charW}px;height:${lineH}px`;
+          vimYank.appendChild(box);
+        }
+        y += lineH;
+        x = col0;
+      }
+    }
+
+    function clearYank() {
+      clearTimeout(yankTimer);
+      yankRange = null;
+      vimYank.textContent = "";
+    }
+
+    function flashYank(from, to) {
+      clearTimeout(yankTimer);
+      yankRange = [from, to];
+      vimYank.classList.remove("fade"); // a new yank replaces a fading one at full strength
+      drawYank();
+      yankTimer = setTimeout(() => {
+        vimYank.classList.add("fade");
+        yankTimer = setTimeout(clearYank, 250);
+      }, 150);
+    }
     // For vimSelfCheck(vimDomCase): each table row runs in the real editor and its undo stack.
     function vimDomCase(text, pos) {
       editor.value = text;
@@ -2612,6 +2702,7 @@ while (true) {
     function setVim(on) {
       vim = on ? createVim(vimDomHost) : null;
       vimToggle.checked = on;
+      clearYank();
       vimSync();
     }
 
@@ -2640,7 +2731,12 @@ while (true) {
       vim.syncSelection();
       vimSync();
     });
-    editor.addEventListener("scroll", () => { if (vim) vimSync(); });
+    editor.addEventListener("scroll", () => {
+      if (!vim) return;
+      vimSync();
+      drawYank();
+    });
+    editor.addEventListener("input", clearYank); // an edit moves the text out from under the flash
 
     vimToggle.addEventListener("change", () => {
       setVim(vimToggle.checked);

@@ -4,14 +4,14 @@ A fast, embeddable, zero-dependency JavaScript engine written from scratch in Zi
 
 Designed for host-controlled scripting (games, plugins, tools, sandboxed automation) where deterministic limits, small footprint, and portable interpreter performance (no JIT / no RWX memory) matter.
 
-**[Try it in your browser →](https://ngnsr.github.io/zqjs/)** The playground runs the engine as WebAssembly, with both engines (VM and tree-walker), step/heap limits, and live AST and bytecode views.
+**[Try it in your browser →](https://ngnsr.github.io/zqjs/)** The playground runs the engine as WebAssembly, with both engines (VM and tree-walker), step/heap limits, live AST and bytecode views, shareable links, and an optional Vim mode.
 
 ## Highlights
 
-- **Faster than QuickJS (`0.81×` geomean over 16 benchmarks; `0.72×` on 11 micro, `1.05×` on 5 real-world workloads):** Pure bytecode interpreter (no JIT / no RWX) with 8-byte NaN-boxed values, 64-byte frames, Shapes (hidden classes), inline caches, slab-pooled heap allocation, and fused superinstructions.
-- **Zero dependencies & compact footprint:** Pure Zig (`0.17.1`), `2.2 MB` stripped `ReleaseFast` CLI (`1.5 MB` `ReleaseSmall`). Embedders (`@import("zqjs")` / `libzqjs.a`) link only the engine.
+- **Faster than QuickJS (`0.82×` geomean over 16 benchmarks; `0.73×` on 11 micro, `1.05×` on 5 real-world workloads):** Pure bytecode interpreter (no JIT / no RWX) with 8-byte NaN-boxed values, 64-byte frames, Shapes (hidden classes), inline caches, slab-pooled heap allocation, and fused superinstructions.
+- **Zero dependencies & compact footprint:** Pure Zig (`0.17.1`), `2.6 MB` stripped `ReleaseFast` CLI (`1.8 MB` `ReleaseSmall`). Embedders (`@import("zqjs")` / `libzqjs.a`) link only the engine.
 - **Modern JavaScript (ES2025 core):** Classes & private fields, closures, generators, `async`/`await`, ES Modules, `BigInt`, `Symbol`, `Proxy`/`Reflect`, `Map`/`Set`/`WeakMap`/`WeakSet`, `ArrayBuffer`/`TypedArray`/`DataView`, `RegExp`, `Date`, `Promise`, `JSON`, and `structuredClone` ([LANGUAGE.md](LANGUAGE.md)).
-- **Explicit Compatibility Contract & Test262 Verified:** Unsupported features report `Unsupported(<feature>)` cleanly instead of silently misbehaving. Verified against **39,720 Test262 tests** (**`36,062` PASS** — `91.42%` of all `built-ins` tests, `90.33%` of `language`, **`90.79%`** overall, **`99.32%`** of applicable tests, **0 parse failures / 0 crashes / 0 internal errors / 0 timeouts** — [TEST262.md](TEST262.md)).
+- **Explicit Compatibility Contract & Test262 Verified:** Unsupported features report `Unsupported(<feature>)` cleanly instead of silently misbehaving. Verified against **39,941 Test262 tests** (**`36,932` PASS** — `94.85%` of all `built-ins` tests, `90.69%` of `language`, **`92.47%`** overall, **`99.45%`** of applicable tests, **0 parse failures / 0 crashes / 0 internal errors / 0 timeouts** — [TEST262.md](TEST262.md)).
 - **Generational GC & Hard Sandboxing:** Non-moving generational GC (~0.06 ms p95 minor pauses at 100k–1M live objects), cooperative step slicing, and hard caps on heap, call depth, stack, strings, and `BigInt` ([GC_DESIGN.md](GC_DESIGN.md)).
 - **Embeddable, Debuggable & Interactive:** Opaque Zig API, C11 ABI (`include/zqjs.h`), bytecode inspector/debugger (`src/debug/`), differential tree-walker oracle (`--engine=treewalk`), and an interactive REPL with syntax highlighting, `Tab` completion, and `Ctrl-R` history.
 
@@ -32,34 +32,34 @@ CLI-to-CLI end-to-end medians (startup + parse + compile + execute, 11 alternati
 
 | Benchmark | ZQJS med | QuickJS med | Ratio (`zqjs/qjs`) |
 |---|---:|---:|---:|
-| `closures.js` | **45.0 ms** | 120.6 ms | **`0.37×`** (2.7× faster) |
-| `branch_dense.js` | **56.1 ms** | 102.9 ms | **`0.55×`** (45% faster) |
-| `int_loop.js` | **43.5 ms** | 68.5 ms | **`0.64×`** (36% faster) |
-| `float_math.js` | **91.0 ms** | 133.0 ms | **`0.68×`** (32% faster) |
-| `scopes.js` | **24.8 ms** | 34.6 ms | **`0.72×`** (28% faster) |
-| `strings.js` | **8.1 ms** | 11.3 ms | **`0.72×`** (28% faster) |
-| `fib.js` | **25.8 ms** | 32.7 ms | **`0.79×`** (21% faster) |
-| `arrays.js` | **132.5 ms** | 164.0 ms | **`0.81×`** (19% faster) |
-| `objects.js` | **27.2 ms** | 31.5 ms | **`0.86×`** (14% faster) |
-| `global_reads.js` | **22.7 ms** | 24.2 ms | **`0.94×`** (6% faster) |
-| `call_chain.js` | 61.6 ms | **50.5 ms** | `1.22×` (22% slower) |
-| **Geometric mean** | — | — | **`0.72×`** |
+| `closures.js` | **44.8 ms** | 120.9 ms | **`0.37×`** (2.7× faster) |
+| `branch_dense.js` | **56.1 ms** | 104.1 ms | **`0.54×`** (46% faster) |
+| `int_loop.js` | **43.0 ms** | 68.6 ms | **`0.63×`** (37% faster) |
+| `float_math.js` | **90.2 ms** | 132.9 ms | **`0.68×`** (32% faster) |
+| `scopes.js` | **24.7 ms** | 34.2 ms | **`0.72×`** (28% faster) |
+| `strings.js` | **8.3 ms** | 11.4 ms | **`0.73×`** (27% faster) |
+| `fib.js` | **26.2 ms** | 32.6 ms | **`0.80×`** (20% faster) |
+| `arrays.js` | **133.6 ms** | 165.0 ms | **`0.81×`** (19% faster) |
+| `objects.js` | **27.9 ms** | 31.9 ms | **`0.87×`** (13% faster) |
+| `global_reads.js` | **22.7 ms** | 24.1 ms | **`0.94×`** (6% faster) |
+| `call_chain.js` | 64.5 ms | **50.5 ms** | `1.28×` (28% slower) |
+| **Geometric mean** | — | — | **`0.73×`** |
 
 Real-world workloads ([bench/macro/](bench/macro/README.md): schema validation, JSON round-trips, an expression interpreter, a physics loop, template rendering; results checked against QuickJS and Node; raw samples in [bench/macro/baseline-qjs.md](bench/macro/baseline-qjs.md)):
 
 | Benchmark | ZQJS med | QuickJS med | Ratio (`zqjs/qjs`) |
 |---|---:|---:|---:|
-| `json_roundtrip.js` | **151.0 ms** | 188.4 ms | **`0.80×`** (20% faster) |
-| `expr_eval.js` | 132.7 ms | **128.2 ms** | `1.03×` (3% slower) |
-| `schema_validate.js` | 199.3 ms | **190.7 ms** | `1.05×` (5% slower) |
-| `template_render.js` | 128.1 ms | **108.4 ms** | `1.18×` (18% slower) |
-| `physics_tick.js` | 138.4 ms | **112.5 ms** | `1.23×` (23% slower) |
+| `json_roundtrip.js` | **154.5 ms** | 189.4 ms | **`0.82×`** (18% faster) |
+| `expr_eval.js` | 134.6 ms | **129.1 ms** | `1.04×` (4% slower) |
+| `schema_validate.js` | 207.9 ms | **191.2 ms** | `1.09×` (9% slower) |
+| `physics_tick.js` | 130.9 ms | **112.3 ms** | `1.17×` (17% slower) |
+| `template_render.js` | 130.2 ms | **110.2 ms** | `1.18×` (18% slower) |
 | **Geometric mean** | — | — | `1.05×` |
 
 **C-ABI embedding throughput (`zig build bench-c`):**
-- `js_to_c_native`: **~8.39M calls/s** (~119 ns/call)
-- `host_js_c_js_roundtrip`: **~3.42M round-trips/s** (~292 ns/trip)
-- `frame_loop_3600` (3,600 game frames): **`17.0 µs` p50** / `19.0 µs` p95 per frame, **`24.0 µs`** max GC pause
+- `js_to_c_native`: **~7.12M calls/s** (~140 ns/call)
+- `host_js_c_js_roundtrip`: **~3.39M round-trips/s** (~295 ns/trip)
+- `frame_loop_3600` (3,600 game frames): **`17.0 µs` p50** / `18.0 µs` p95 per frame, **`28.0 µs`** max GC pause
 
 ---
 
@@ -78,7 +78,7 @@ Legacy sloppy-mode hazards are **intentionally excluded** by design rather than 
 - `with`, `eval` / `Function(...)`, legacy octals, and huge sparse array gaps (`>= 2^20`).
 - Standard built-ins outside ZQJS's scope (e.g. `Intl`, `Temporal`, `Atomics`, `SharedArrayBuffer`, `WeakRef`, `FinalizationRegistry`) report `Unsupported(builtin)` naming the exact identifier.
 
-See [LANGUAGE.md](LANGUAGE.md) for the complete specification and [TEST262.md](TEST262.md) for the full 39,720-test conformance breakdown.
+See [LANGUAGE.md](LANGUAGE.md) for the complete specification and [TEST262.md](TEST262.md) for the full 39,941-test conformance breakdown.
 
 ---
 
@@ -106,8 +106,8 @@ curl -fsSL https://raw.githubusercontent.com/ngnsr/zqjs/main/install.sh | ZQJS_V
 ```sh
 # Build
 zig build                                        # ReleaseSafe (default) CLI + libzqjs.a + include/zqjs.h
-zig build cli -Doptimize=ReleaseFast -Dstrip=true # 2.2 MB stripped fast CLI
-zig build cli -Doptimize=ReleaseSmall            # 1.5 MB auto-stripped compact CLI
+zig build cli -Doptimize=ReleaseFast -Dstrip=true # 2.6 MB stripped fast CLI
+zig build cli -Doptimize=ReleaseSmall            # 1.8 MB auto-stripped compact CLI
 
 # Run scripts & REPL
 zig-out/bin/zqjs                                 # start interactive REPL (--repl, --no-color)
@@ -195,7 +195,7 @@ For a C11 multi-plugin cooperative host, see [examples/plugin_host.c](examples/p
 
 - [EMBEDDING.md](EMBEDDING.md) — Zig & C11 embedding API (lifecycle, handles, step slices, modules, errors)
 - [LANGUAGE.md](LANGUAGE.md) — supported JavaScript subset and Node compatibility contract
-- [TEST262.md](TEST262.md) — ECMAScript Test262 conformance runner and results (39,720 executed tests, `36,062` PASS, `99.32%` applicable)
+- [TEST262.md](TEST262.md) — ECMAScript Test262 conformance runner and results (39,941 executed tests, `36,932` PASS, `99.45%` applicable)
 - [PERF_PLAN.md](PERF_PLAN.md) — performance architecture, M52–M69 progression (`0.71×` QuickJS geomean, 11/11 faster), and why JIT is deferred
 - [ARCHITECTURE.md](ARCHITECTURE.md) — module layout and ownership
 - [GC_DESIGN.md](GC_DESIGN.md) — generational collector, card tables, ephemerons, and verification

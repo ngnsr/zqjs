@@ -357,7 +357,7 @@ pub const Vm = struct {
         try val_roots.register(rt);
         defer val_roots.unregister(rt);
 
-        const proto_val = try object.get(rt, new_target, try object.named(rt, "prototype"));
+        const proto_val = try object.get(rt, new_target, try builtins.prototypeKey(rt));
         const r = try builtins.realm(rt);
         const instance_proto = if (proto_val.isObject()) proto_val.asObject() else blk: {
             try builtins.checkFunctionRealm(rt, new_target);
@@ -2629,7 +2629,7 @@ pub const Vm = struct {
             .vm => |v| @ptrCast(@alignCast(v.proto)),
             else => return vm.bug("a non-VM closure in the VM"),
         };
-        const proto_val = try object.get(rt, target, try object.named(rt, "prototype"));
+        const proto_val = try object.get(rt, target, try builtins.prototypeKey(rt));
         const r = try builtins.realm(rt);
         const instance = try rt.heap.newObject(if (proto_val.isObject()) proto_val.asObject() else r.object_prototype);
         const init_this: ?Value = if (tc_proto.has_super_ctor) null else Value.fromObject(instance);

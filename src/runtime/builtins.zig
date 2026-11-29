@@ -200,6 +200,8 @@ pub const Realm = struct {
     /// RegExp protocol property names, interned on first use (`regexp.key`) and rooted here,
     /// so `replace`/`exec` don't re-hash "lastIndex", "flags", ... on every call.
     regexp_names: [std.enums.values(regexp.Name).len]?*heap_mod.String = @splat(null),
+    /// "prototype", interned on first use (`prototypeKey`) and rooted here: every `new` reads it.
+    prototype_name: ?*heap_mod.String = null,
     math: *Object,
     json: *Object,
     console: *Object,
@@ -341,6 +343,16 @@ pub const ViewsRealm = struct {
         };
     }
 };
+
+/// The "prototype" key, interned once per realm instead of on every construct.
+pub fn prototypeKey(rt: *Runtime) Error!object.Key {
+    _ = try realm(rt);
+    const slot = &rt.realm.?.prototype_name;
+    if (slot.*) |a| return object.namedAtom(a);
+    const a = try rt.heap.internAscii("prototype");
+    slot.* = a;
+    return object.namedAtom(a);
+}
 
 pub fn realm(rt: *Runtime) Error!*const Realm {
     if (rt.realm) |*r| return r;

@@ -1,7 +1,7 @@
 //! CLI.
 //!   zqjs [options] FILE | zqjs [options] - | zqjs [options] -e SOURCE
 //! options:
-//!   -V, --version    print version and exit
+//!   -v, -V, --version  print version and exit
 //!   --sandbox        disable JS/REPL filesystem access (imports, .load/.save, history)
 //!   --test           harness output mode (used to compare with node)
 //!   --dump-ast       print the resolved AST instead of running
@@ -21,9 +21,9 @@ const usage =
     \\usage: zqjs [--repl] [options]
     \\       zqjs [--test | --dump-ast | --dump-bytecode] [options] FILE | -
     \\       zqjs [--test | --dump-ast | --dump-bytecode] [options] -e SOURCE
-    \\       zqjs -V | --version
+    \\       zqjs -v | -V | --version
     \\
-    \\  -V, --version      print version and exit
+    \\  -v, -V, --version  print version and exit
     \\  --repl             start the interactive REPL
     \\  --module           execute input as an ES Module (default for .mjs files)
     \\  --preload FILE     execute script FILE in the same runtime before the entry (repeatable)
@@ -42,6 +42,11 @@ const usage =
 /// command line an accidental infinite loop should stop by itself: ~25M steps/s in a
 /// Debug build, so this ends a runaway script within seconds.
 const cli_default_steps: u64 = 200_000_000;
+
+/// `-v` like node; `-V` and `--version` as before.
+fn isVersionFlag(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V") or std.mem.eql(u8, arg, "-v");
+}
 
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
@@ -77,8 +82,8 @@ pub fn main(init: std.process.Init) !u8 {
     var preloads: std.ArrayList([]const u8) = .empty;
     var limits: zqjs.Limits = .{ .max_steps = cli_default_steps };
     var options: zqjs.RunOptions = .{};
-    while (rest.len > 0 and (std.mem.startsWith(u8, rest[0], "--") or std.mem.eql(u8, rest[0], "-V"))) {
-        if (std.mem.eql(u8, rest[0], "--version") or std.mem.eql(u8, rest[0], "-V")) {
+    while (rest.len > 0 and (std.mem.startsWith(u8, rest[0], "--") or isVersionFlag(rest[0]))) {
+        if (isVersionFlag(rest[0])) {
             try out.print("zqjs {s}\n", .{cli_options.version});
             return 0;
         } else if (std.mem.eql(u8, rest[0], "--repl")) {

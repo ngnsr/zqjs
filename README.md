@@ -9,9 +9,9 @@ Designed for host-controlled scripting (games, plugins, tools, sandboxed automat
 ## Highlights
 
 - **Faster than QuickJS (`0.82×` geomean over 16 benchmarks; `0.73×` on 11 micro, `1.05×` on 5 real-world workloads):** Pure bytecode interpreter (no JIT / no RWX) with 8-byte NaN-boxed values, 64-byte frames, Shapes (hidden classes), inline caches, slab-pooled heap allocation, and fused superinstructions.
-- **Zero dependencies & compact footprint:** Pure Zig (`0.17.1`), `2.2 MB` stripped `ReleaseFast` CLI (`1.5 MB` `ReleaseSmall`). Embedders (`@import("zqjs")` / `libzqjs.a`) link only the engine.
+- **Zero dependencies & compact footprint:** Pure Zig (`0.17.1`), `2.6 MB` stripped `ReleaseFast` CLI (`1.8 MB` `ReleaseSmall`). Embedders (`@import("zqjs")` / `libzqjs.a`) link only the engine.
 - **Modern JavaScript (ES2025 core):** Classes & private fields, closures, generators, `async`/`await`, ES Modules, `BigInt`, `Symbol`, `Proxy`/`Reflect`, `Map`/`Set`/`WeakMap`/`WeakSet`, `ArrayBuffer`/`TypedArray`/`DataView`, `RegExp`, `Date`, `Promise`, `JSON`, and `structuredClone` ([LANGUAGE.md](LANGUAGE.md)).
-- **Explicit Compatibility Contract & Test262 Verified:** Unsupported features report `Unsupported(<feature>)` cleanly instead of silently misbehaving. Verified against **39,720 Test262 tests** (**`36,062` PASS** — `91.42%` of all `built-ins` tests, `90.33%` of `language`, **`90.79%`** overall, **`99.32%`** of applicable tests, **0 parse failures / 0 crashes / 0 internal errors / 0 timeouts** — [TEST262.md](TEST262.md)).
+- **Explicit Compatibility Contract & Test262 Verified:** Unsupported features report `Unsupported(<feature>)` cleanly instead of silently misbehaving. Verified against **39,941 Test262 tests** (**`36,932` PASS** — `94.85%` of all `built-ins` tests, `90.69%` of `language`, **`92.47%`** overall, **`99.45%`** of applicable tests, **0 parse failures / 0 crashes / 0 internal errors / 0 timeouts** — [TEST262.md](TEST262.md)).
 - **Generational GC & Hard Sandboxing:** Non-moving generational GC (~0.06 ms p95 minor pauses at 100k–1M live objects), cooperative step slicing, and hard caps on heap, call depth, stack, strings, and `BigInt` ([GC_DESIGN.md](GC_DESIGN.md)).
 - **Embeddable, Debuggable & Interactive:** Opaque Zig API, C11 ABI (`include/zqjs.h`), bytecode inspector/debugger (`src/debug/`), differential tree-walker oracle (`--engine=treewalk`), and an interactive REPL with syntax highlighting, `Tab` completion, and `Ctrl-R` history.
 
@@ -78,7 +78,7 @@ Legacy sloppy-mode hazards are **intentionally excluded** by design rather than 
 - `with`, `eval` / `Function(...)`, legacy octals, and huge sparse array gaps (`>= 2^20`).
 - Standard built-ins outside ZQJS's scope (e.g. `Intl`, `Temporal`, `Atomics`, `SharedArrayBuffer`, `WeakRef`, `FinalizationRegistry`) report `Unsupported(builtin)` naming the exact identifier.
 
-See [LANGUAGE.md](LANGUAGE.md) for the complete specification and [TEST262.md](TEST262.md) for the full 39,720-test conformance breakdown.
+See [LANGUAGE.md](LANGUAGE.md) for the complete specification and [TEST262.md](TEST262.md) for the full 39,941-test conformance breakdown.
 
 ---
 
@@ -106,8 +106,8 @@ curl -fsSL https://raw.githubusercontent.com/ngnsr/zqjs/main/install.sh | ZQJS_V
 ```sh
 # Build
 zig build                                        # ReleaseSafe (default) CLI + libzqjs.a + include/zqjs.h
-zig build cli -Doptimize=ReleaseFast -Dstrip=true # 2.2 MB stripped fast CLI
-zig build cli -Doptimize=ReleaseSmall            # 1.5 MB auto-stripped compact CLI
+zig build cli -Doptimize=ReleaseFast -Dstrip=true # 2.6 MB stripped fast CLI
+zig build cli -Doptimize=ReleaseSmall            # 1.8 MB auto-stripped compact CLI
 
 # Run scripts & REPL
 zig-out/bin/zqjs                                 # start interactive REPL (--repl, --no-color)
@@ -195,7 +195,7 @@ For a C11 multi-plugin cooperative host, see [examples/plugin_host.c](examples/p
 
 - [EMBEDDING.md](EMBEDDING.md) — Zig & C11 embedding API (lifecycle, handles, step slices, modules, errors)
 - [LANGUAGE.md](LANGUAGE.md) — supported JavaScript subset and Node compatibility contract
-- [TEST262.md](TEST262.md) — ECMAScript Test262 conformance runner and results (39,720 executed tests, `36,062` PASS, `99.32%` applicable)
+- [TEST262.md](TEST262.md) — ECMAScript Test262 conformance runner and results (39,941 executed tests, `36,932` PASS, `99.45%` applicable)
 - [PERF_PLAN.md](PERF_PLAN.md) — performance architecture, M52–M69 progression (`0.71×` QuickJS geomean, 11/11 faster), and why JIT is deferred
 - [ARCHITECTURE.md](ARCHITECTURE.md) — module layout and ownership
 - [GC_DESIGN.md](GC_DESIGN.md) — generational collector, card tables, ephemerons, and verification

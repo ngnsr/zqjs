@@ -2682,9 +2682,21 @@ pub const Vm = struct {
             .vm => |v| @ptrCast(@alignCast(v.proto)),
             else => return vm.bug("a non-VM closure in the VM"),
         };
-        const proto_val = try object.get(rt, target, try builtins.prototypeKey(rt));
-        const r = try builtins.realm(rt);
-        const instance = try rt.heap.newObject(if (proto_val.isObject()) proto_val.asObject() else r.object_prototype);
+        const instance_proto: *heap.Object = if (tc.meta) |m| blk: {
+            if (m.props.count() == 0) {
+                if (m.prototype) |pv| {
+                    if (pv.isObject()) break :blk pv.asObject();
+                }
+            }
+            const proto_val = try object.get(rt, target, try builtins.prototypeKey(rt));
+            const r = try builtins.realm(rt);
+            break :blk if (proto_val.isObject()) proto_val.asObject() else r.object_prototype;
+        } else blk: {
+            const proto_val = try object.get(rt, target, try builtins.prototypeKey(rt));
+            const r = try builtins.realm(rt);
+            break :blk if (proto_val.isObject()) proto_val.asObject() else r.object_prototype;
+        };
+        const instance = try rt.heap.newObject(instance_proto);
         const init_this: ?Value = if (tc_proto.has_super_ctor) null else Value.fromObject(instance);
         if (!is_spread and combined.len == 0) {
             try vm.enter(tc, base, args_start, @intCast(args_slice.len), next, init_this, true, false, instance, new_target);

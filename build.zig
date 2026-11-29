@@ -409,10 +409,16 @@ pub fn build(b: *std.Build) void {
         playground_dir,
         "worker.js",
     );
+    const install_playground_og = b.addInstallFileWithDir(
+        b.path("playground/og.png"),
+        playground_dir,
+        "og.png",
+    );
     const playground_step = b.step("playground", "Build static Browser WASM Playground into zig-out/playground/");
     playground_step.dependOn(&install_playground_wasm.step);
     playground_step.dependOn(&install_playground_html.step);
     playground_step.dependOn(&install_playground_worker.step);
+    playground_step.dependOn(&install_playground_og.step);
 
     const playground_test_mod = b.createModule(.{
         .root_source_file = b.path("src/wasm_playground.zig"),

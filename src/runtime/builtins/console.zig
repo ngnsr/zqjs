@@ -86,11 +86,14 @@ fn flushLine(rt: *Runtime, buf: *std.Io.Writer.Allocating) Error!void {
     try writeIndented(rt, r.console_group_depth, buf.written());
 }
 
+/// node's console.log and `%O` inspect to depth 2; inspect's depth counts one more.
+const log_depth = 3;
+
 fn formatArgPlain(rt: *Runtime, w: *std.Io.Writer, v: Value) Error!void {
     if (v.isString()) {
         try ops.writeUtf16(w, v.asString().units);
     } else {
-        try inspect.inspect(rt, v, w, .{ .color = false });
+        try inspect.inspect(rt, v, w, .{ .depth = log_depth, .color = false });
     }
 }
 
@@ -163,9 +166,9 @@ fn formatSpecifier(rt: *Runtime, w: *std.Io.Writer, spec: u16, v: Value) Error!v
                 }
             }
         },
-        // shortcut: %o prints like %O; node's also shows hidden properties ([length]). Add a
-        // showHidden option to inspect if a script depends on it.
-        'o', 'O' => try inspect.inspect(rt, v, w, .{ .color = false }),
+        // node: `%o` is `{ showHidden: true, depth: 4 }` (inspect's depth counts one more).
+        'o' => try inspect.inspect(rt, v, w, .{ .depth = 5, .show_hidden = true, .color = false }),
+        'O' => try inspect.inspect(rt, v, w, .{ .depth = log_depth, .color = false }),
         'j' => {
             const res = json.stringify(rt, v) catch |e| switch (e) {
                 error.Thrown => {
@@ -688,6 +691,8 @@ test "console substitutions, count, group, dir, table, assert" {
         \\console.groupEnd();
         \\console.groupEnd();
         \\console.log("after");
+        \\console.log({ a: { b: { c: { d: 1 } } } }, "%O");
+        \\console.log("%O", { a: { b: { c: { d: 1 } } } });
         \\console.dir({ a: { b: { c: { d: 1 } } } });
         \\console.dir({ a: { b: { c: 1 } } }, { depth: 1 });
         \\console.dir({ a: { b: { c: 1 } } }, { depth: null });
@@ -718,6 +723,8 @@ test "console substitutions, count, group, dir, table, assert" {
         \\    in g2
         \\    Assertion failed: bad val
         \\after
+        \\{ a: { b: { c: [Object] } } } %O
+        \\{ a: { b: { c: [Object] } } }
         \\{ a: { b: { c: [Object] } } }
         \\{ a: { b: [Object] } }
         \\{ a: { b: { c: 1 } } }

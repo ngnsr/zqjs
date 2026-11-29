@@ -3518,7 +3518,36 @@ noinline fn fastGetPropPoly(o: *const heap.Object, atom_addr: usize, sid: u32, b
     return null;
 }
 
+/// The common hits, kept small so they skip `fastGetPropFull`'s prologue and kind dispatch: a
+/// plain shaped object's own data property, or one on its plain shaped prototype (a method),
+/// found in the site's first cache entry.
 fn fastGetProp(rt: *Runtime, p: *const Proto, pc: u32, base: Value, atom: *heap.String) ?Value {
+    if (base.isObject()) {
+        const o = base.asObject();
+        if (o.kind == .ordinary and o.builtin == null and o.props == .shaped) {
+            const ic = propIcBucket(rt, p, pc)[0];
+            if (ic.atom_addr == @intFromPtr(atom) and ic.shape_id == o.props.shapeId()) {
+                if (ic.kind == 1) {
+                    o.obj.checkLive();
+                    const v = o.props.getShapedSlot(ic.slot);
+                    heap.checkValue(v);
+                    return v;
+                }
+                if (ic.kind == 2) if (o.proto) |proto| {
+                    if (proto.kind == .ordinary and proto.props.shapeId() == ic.proto_shape_id) {
+                        proto.obj.checkLive();
+                        const v = proto.props.getShapedSlot(ic.slot);
+                        heap.checkValue(v);
+                        return v;
+                    }
+                };
+            }
+        }
+    }
+    return fastGetPropFull(rt, p, pc, base, atom);
+}
+
+noinline fn fastGetPropFull(rt: *Runtime, p: *const Proto, pc: u32, base: Value, atom: *heap.String) ?Value {
     const atom_addr = @intFromPtr(atom);
     if (!base.isObject()) {
         if (base.isNative()) return fastGetNativeStatic(rt, p, pc, base, atom);

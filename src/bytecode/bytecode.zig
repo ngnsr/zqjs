@@ -582,6 +582,9 @@ pub const Proto = struct {
     has_mapped_arguments: bool = false,
     has_super_ctor: bool = false,
     has_home_object: bool = false,
+    /// Precomputed fast-call arity (`0..=2`) when eligible for inline `.call` entry
+    /// (`!is_async and !is_class_constructor and !is_arrow and param_slot == 0 and new_target_slot == null and param_count == slot_count <= 2`); `255` otherwise.
+    fast_call_arity: u8 = 255,
     length: u16 = 0,
     /// The function's name, for listings and traces ("" if anonymous or the script).
     name: []const u8 = "",

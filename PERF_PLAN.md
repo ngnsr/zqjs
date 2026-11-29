@@ -11,6 +11,7 @@ At the M10 checkpoint (`05c0c7a`, see `ROADMAP.md` and `bench/suite/baseline-qjs
 - **Closures (`closures.js`):** `0.75×` QuickJS (faster than QuickJS)
 - **Objects, fib, loops, arrays, calls:** `1.66×–2.33×` QuickJS
 - **C-ABI throughput:** `~6.59M calls/s` (`js_to_c_native`), `~4.87M trips/s` (`host_js_c_js_roundtrip`), `18.0 µs` p50 per frame on `frame_loop_3600`
+- **C-ABI throughput at v0.2.0 (`a579813`):** `~7.12M calls/s` (`js_to_c_native`), `~3.39M trips/s` (`host_js_c_js_roundtrip`), `17.0 µs` p50 per frame on `frame_loop_3600`
 
 ### M52–M69 Checkpoints (D82–D89 + Slab Pools, Fast `push`/Shaped `get_elem` & Register Discipline — Geomean `0.71×` QuickJS, 11/11 Faster!)
 

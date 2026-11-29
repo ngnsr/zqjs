@@ -1265,6 +1265,7 @@ test "inspect: Map, Set, Promise, typed arrays and %o's [length] lay out like no
         \\console.log(new Set(Array.from({ length: 10 }, (_, i) => i)));
         \\console.log({ m: new Map([[1, 2]]), s: new Set(), e: [], o: {} });
         \\console.log(new Uint8Array(10));
+        \\console.log(new Float16Array([1.5, 2.5, 3.5]));
         \\console.log(new Float64Array([1.5, 2.5, 3.5]));
         \\console.log('%o', [1, 2, [3]]);
         \\console.log('%o', { a: [1] });
@@ -1291,6 +1292,7 @@ test "inspect: Map, Set, Promise, typed arrays and %o's [length] lay out like no
         \\  0, 0, 0, 0, 0,
         \\  0, 0, 0, 0, 0
         \\]
+        \\Float16Array(3) [ 1.5, 2.5, 3.5 ]
         \\Float64Array(3) [ 1.5, 2.5, 3.5 ]
         \\[ 1, 2, [ 3, [length]: 1 ], [length]: 3 ]
         \\{ a: [ 1, [length]: 1 ] }

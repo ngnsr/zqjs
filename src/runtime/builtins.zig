@@ -49,6 +49,7 @@ const console = @import("builtins/console.zig");
 
 // Re-export public built-in APIs so callers outside `src/runtime/builtins*` keep the exact facade.
 pub const viewsRealm = typed_array.viewsRealm;
+pub const typedArrayPrototype = typed_array.typedArrayPrototype;
 pub const hasAutoPrototype = function_error.hasAutoPrototype;
 pub const isGeneratorFunction = function_error.isGeneratorFunction;
 pub const FunctionKind = function_error.FunctionKind;
@@ -307,10 +308,10 @@ pub const ViewsRealm = struct {
     data_view_namespace: *Object,
     typed_array_prototype: *Object,
     typed_array_namespace: *Object,
-    typed_array_prototypes: [11]*Object,
-    typed_array_namespaces: [11]*Object,
+    typed_array_prototypes: [12]?*Object = @splat(null),
+    typed_array_namespaces: [12]?*Object = @splat(null),
 
-    pub fn objects(v: *const ViewsRealm) [28]*Object {
+    pub fn objects(v: *const ViewsRealm) [30]?*Object {
         return .{
             v.array_buffer_prototype,
             v.array_buffer_namespace,
@@ -329,6 +330,7 @@ pub const ViewsRealm = struct {
             v.typed_array_prototypes[8],
             v.typed_array_prototypes[9],
             v.typed_array_prototypes[10],
+            v.typed_array_prototypes[11],
             v.typed_array_namespaces[0],
             v.typed_array_namespaces[1],
             v.typed_array_namespaces[2],
@@ -340,6 +342,7 @@ pub const ViewsRealm = struct {
             v.typed_array_namespaces[8],
             v.typed_array_namespaces[9],
             v.typed_array_namespaces[10],
+            v.typed_array_namespaces[11],
         };
     }
 };
@@ -510,7 +513,7 @@ pub const typed_array_global: Native = .{
     .namespace = .typed_array,
 };
 
-pub const typed_array_ctors: [11]Native = .{
+pub const typed_array_ctors: [12]Native = .{
     .{ .name = "Int8Array", .length = 3, .call = typed_array.typedArrayWithoutNew, .construct = typed_array.typedArrayConstructInt8, .namespace = .int8_array },
     .{ .name = "Uint8Array", .length = 3, .call = typed_array.typedArrayWithoutNew, .construct = typed_array.typedArrayConstructUint8, .namespace = .uint8_array },
     .{ .name = "Uint8ClampedArray", .length = 3, .call = typed_array.typedArrayWithoutNew, .construct = typed_array.typedArrayConstructUint8Clamped, .namespace = .uint8_clamped_array },
@@ -518,6 +521,7 @@ pub const typed_array_ctors: [11]Native = .{
     .{ .name = "Uint16Array", .length = 3, .call = typed_array.typedArrayWithoutNew, .construct = typed_array.typedArrayConstructUint16, .namespace = .uint16_array },
     .{ .name = "Int32Array", .length = 3, .call = typed_array.typedArrayWithoutNew, .construct = typed_array.typedArrayConstructInt32, .namespace = .int32_array },
     .{ .name = "Uint32Array", .length = 3, .call = typed_array.typedArrayWithoutNew, .construct = typed_array.typedArrayConstructUint32, .namespace = .uint32_array },
+    .{ .name = "Float16Array", .length = 3, .call = typed_array.typedArrayWithoutNew, .construct = typed_array.typedArrayConstructFloat16, .namespace = .float16_array },
     .{ .name = "Float32Array", .length = 3, .call = typed_array.typedArrayWithoutNew, .construct = typed_array.typedArrayConstructFloat32, .namespace = .float32_array },
     .{ .name = "Float64Array", .length = 3, .call = typed_array.typedArrayWithoutNew, .construct = typed_array.typedArrayConstructFloat64, .namespace = .float64_array },
     .{ .name = "BigInt64Array", .length = 3, .call = typed_array.typedArrayWithoutNew, .construct = typed_array.typedArrayConstructBigInt64, .namespace = .bigint64_array },
@@ -564,17 +568,18 @@ pub fn namespaceObject(rt: *Runtime, n: *const Native) Error!?*Object {
         .array_buffer => (try typed_array.viewsRealm(rt)).array_buffer_namespace,
         .data_view => (try typed_array.viewsRealm(rt)).data_view_namespace,
         .typed_array => (try typed_array.viewsRealm(rt)).typed_array_namespace,
-        .int8_array => (try typed_array.viewsRealm(rt)).typed_array_namespaces[0],
-        .uint8_array => (try typed_array.viewsRealm(rt)).typed_array_namespaces[1],
-        .uint8_clamped_array => (try typed_array.viewsRealm(rt)).typed_array_namespaces[2],
-        .int16_array => (try typed_array.viewsRealm(rt)).typed_array_namespaces[3],
-        .uint16_array => (try typed_array.viewsRealm(rt)).typed_array_namespaces[4],
-        .int32_array => (try typed_array.viewsRealm(rt)).typed_array_namespaces[5],
-        .uint32_array => (try typed_array.viewsRealm(rt)).typed_array_namespaces[6],
-        .float32_array => (try typed_array.viewsRealm(rt)).typed_array_namespaces[7],
-        .float64_array => (try typed_array.viewsRealm(rt)).typed_array_namespaces[8],
-        .bigint64_array => (try typed_array.viewsRealm(rt)).typed_array_namespaces[9],
-        .biguint64_array => (try typed_array.viewsRealm(rt)).typed_array_namespaces[10],
+        .int8_array => try typed_array.typedArrayNamespace(rt, .int8),
+        .uint8_array => try typed_array.typedArrayNamespace(rt, .uint8),
+        .uint8_clamped_array => try typed_array.typedArrayNamespace(rt, .uint8_clamped),
+        .int16_array => try typed_array.typedArrayNamespace(rt, .int16),
+        .uint16_array => try typed_array.typedArrayNamespace(rt, .uint16),
+        .int32_array => try typed_array.typedArrayNamespace(rt, .int32),
+        .uint32_array => try typed_array.typedArrayNamespace(rt, .uint32),
+        .float16_array => try typed_array.typedArrayNamespace(rt, .float16),
+        .float32_array => try typed_array.typedArrayNamespace(rt, .float32),
+        .float64_array => try typed_array.typedArrayNamespace(rt, .float64),
+        .bigint64_array => try typed_array.typedArrayNamespace(rt, .bigint64),
+        .biguint64_array => try typed_array.typedArrayNamespace(rt, .biguint64),
         .text_encoder => r.text_encoder_namespace,
         .text_decoder => r.text_decoder_namespace,
     };
@@ -590,6 +595,7 @@ pub fn nativeProto(rt: *Runtime, n: *const Native) Error!Value {
         .uint16_array,
         .int32_array,
         .uint32_array,
+        .float16_array,
         .float32_array,
         .float64_array,
         .bigint64_array,
@@ -631,17 +637,18 @@ pub fn constructorPrototype(rt: *Runtime, n: *const Native) Error!?*Object {
         .array_buffer => (try typed_array.viewsRealm(rt)).array_buffer_prototype,
         .data_view => (try typed_array.viewsRealm(rt)).data_view_prototype,
         .typed_array => (try typed_array.viewsRealm(rt)).typed_array_prototype,
-        .int8_array => (try typed_array.viewsRealm(rt)).typed_array_prototypes[0],
-        .uint8_array => (try typed_array.viewsRealm(rt)).typed_array_prototypes[1],
-        .uint8_clamped_array => (try typed_array.viewsRealm(rt)).typed_array_prototypes[2],
-        .int16_array => (try typed_array.viewsRealm(rt)).typed_array_prototypes[3],
-        .uint16_array => (try typed_array.viewsRealm(rt)).typed_array_prototypes[4],
-        .int32_array => (try typed_array.viewsRealm(rt)).typed_array_prototypes[5],
-        .uint32_array => (try typed_array.viewsRealm(rt)).typed_array_prototypes[6],
-        .float32_array => (try typed_array.viewsRealm(rt)).typed_array_prototypes[7],
-        .float64_array => (try typed_array.viewsRealm(rt)).typed_array_prototypes[8],
-        .bigint64_array => (try typed_array.viewsRealm(rt)).typed_array_prototypes[9],
-        .biguint64_array => (try typed_array.viewsRealm(rt)).typed_array_prototypes[10],
+        .int8_array => try typed_array.typedArrayPrototype(rt, .int8),
+        .uint8_array => try typed_array.typedArrayPrototype(rt, .uint8),
+        .uint8_clamped_array => try typed_array.typedArrayPrototype(rt, .uint8_clamped),
+        .int16_array => try typed_array.typedArrayPrototype(rt, .int16),
+        .uint16_array => try typed_array.typedArrayPrototype(rt, .uint16),
+        .int32_array => try typed_array.typedArrayPrototype(rt, .int32),
+        .uint32_array => try typed_array.typedArrayPrototype(rt, .uint32),
+        .float16_array => try typed_array.typedArrayPrototype(rt, .float16),
+        .float32_array => try typed_array.typedArrayPrototype(rt, .float32),
+        .float64_array => try typed_array.typedArrayPrototype(rt, .float64),
+        .bigint64_array => try typed_array.typedArrayPrototype(rt, .bigint64),
+        .biguint64_array => try typed_array.typedArrayPrototype(rt, .biguint64),
         .text_encoder => r.text_encoder_prototype,
         .text_decoder => r.text_decoder_prototype,
     };
@@ -765,10 +772,11 @@ const builtin_globals = std.StaticStringMap(GlobalTarget).initComptime([_]struct
     .{ "Uint16Array", .{ .native = &typed_array_ctors[4] } },
     .{ "Int32Array", .{ .native = &typed_array_ctors[5] } },
     .{ "Uint32Array", .{ .native = &typed_array_ctors[6] } },
-    .{ "Float32Array", .{ .native = &typed_array_ctors[7] } },
-    .{ "Float64Array", .{ .native = &typed_array_ctors[8] } },
-    .{ "BigInt64Array", .{ .native = &typed_array_ctors[9] } },
-    .{ "BigUint64Array", .{ .native = &typed_array_ctors[10] } },
+    .{ "Float16Array", .{ .native = &typed_array_ctors[7] } },
+    .{ "Float32Array", .{ .native = &typed_array_ctors[8] } },
+    .{ "Float64Array", .{ .native = &typed_array_ctors[9] } },
+    .{ "BigInt64Array", .{ .native = &typed_array_ctors[10] } },
+    .{ "BigUint64Array", .{ .native = &typed_array_ctors[11] } },
     .{ "Math", .math },
     .{ "JSON", .json },
     .{ "console", .console },

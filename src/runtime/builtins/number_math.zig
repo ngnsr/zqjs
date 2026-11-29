@@ -15,6 +15,7 @@ const date = @import("../date.zig");
 const builtins = @import("../builtins.zig");
 const common = @import("common.zig");
 const function_error = @import("function_error.zig");
+const iterator = @import("iterator.zig");
 
 pub fn register(rt: *Runtime, r: *const builtins.Realm) Error!void {
     try common.method(rt, r.number_namespace, "isInteger", &number_is_integer);
@@ -1195,6 +1196,7 @@ fn registerMath(rt: *Runtime, m: *Object) Error!void {
     try common.method(rt, m, "f16round", &math_f16round);
     try common.method(rt, m, "hypot", &math_hypot);
     try common.method(rt, m, "random", &math_random);
+    try common.method(rt, m, "sumPrecise", &math_sum_precise);
 }
 
 const math_abs: Native = .{ .name = "abs", .length = 1, .call = mathAbs };
@@ -1268,6 +1270,8 @@ const math_f16round: Native = .{ .name = "f16round", .length = 1, .call = mathF1
 const math_hypot: Native = .{ .name = "hypot", .length = 2, .call = mathHypot };
 
 const math_random: Native = .{ .name = "random", .call = mathRandom };
+
+const math_sum_precise: Native = .{ .name = "sumPrecise", .length = 1, .call = mathSumPrecise };
 
 fn mathAbs(rt: *Runtime, _: Value, args: []const Value) Error!Value {
     return Value.fromNumber(@abs(try ops.toNumber(rt, common.arg(args, 0))));
@@ -1512,6 +1516,199 @@ fn mathHypot(rt: *Runtime, _: Value, args: []const Value) Error!Value {
 
 fn mathRandom(rt: *Runtime, _: Value, _: []const Value) Error!Value {
     return Value.fromNumber(rt.nextRandom());
+}
+
+/// Exact IEEE-754 f64 summation via Shewchuk's adaptive non-overlapping expansion
+/// with overflow tracking in multiples of 2^1023 so intermediate sums above
+/// `Number.MAX_VALUE` never lose precision when later terms cancel them back.
+const ShewchukSum = struct {
+    const two_1023: f64 = @bitCast(@as(u64, 0x7FE0_0000_0000_0000));
+    const three_half_1023: f64 = @bitCast(@as(u64, 0x7FE8_0000_0000_0000));
+    const two_1022: f64 = @bitCast(@as(u64, 0x7FD0_0000_0000_0000));
+    const min_normal_x2: f64 = @bitCast(@as(u64, 0x0020_0000_0000_0000)); // 2^-1021
+    const sticky_tiny: f64 = @bitCast(@as(u64, 0x0170_0000_0000_0000)); // 2^-1000
+
+    partials: std.ArrayList(f64) = .empty,
+    /// Multiples of 2^1023 split out when an intermediate partial sum overflows f64.
+    overflow: i64 = 0,
+
+    fn deinit(self: *ShewchukSum, gpa: std.mem.Allocator) void {
+        self.partials.deinit(gpa);
+    }
+
+    fn add(self: *ShewchukSum, gpa: std.mem.Allocator, x_in: f64) std.mem.Allocator.Error!void {
+        var x = x_in;
+        var i: usize = 0;
+        const buf = self.partials.items;
+        for (buf) |y_orig| {
+            var y = y_orig;
+            if (@abs(x) < @abs(y)) std.mem.swap(f64, &x, &y);
+            var hi = x + y;
+            var lo: f64 = undefined;
+            if (!std.math.isFinite(hi)) {
+                const xh = x * 0.5;
+                const yh = y * 0.5;
+                const hih = xh + yh;
+                const loh = yh - (hih - xh);
+                const sign: f64 = if (hih > 0.0) 1.0 else -1.0;
+                if (@abs(hih) >= three_half_1023) {
+                    hi = (hih - sign * three_half_1023) * 2.0;
+                    self.overflow += if (hih > 0.0) @as(i64, 3) else @as(i64, -3);
+                } else {
+                    hi = (hih - sign * two_1023) * 2.0;
+                    self.overflow += if (hih > 0.0) @as(i64, 2) else @as(i64, -2);
+                }
+                lo = loh * 2.0;
+                if (hi != 0.0 and lo != 0.0) {
+                    const s2 = hi + lo;
+                    lo = lo - (s2 - hi);
+                    hi = s2;
+                }
+            } else {
+                lo = y - (hi - x);
+            }
+            if (lo != 0.0) {
+                buf[i] = lo;
+                i += 1;
+            }
+            x = hi;
+        }
+        self.partials.items.len = i;
+        if (x != 0.0) {
+            try self.partials.append(gpa, x);
+        }
+    }
+
+    /// Exact round-to-nearest-even of a non-overlapping finite expansion (CPython math.fsum).
+    fn roundPartials(partials: []const f64, gpa: std.mem.Allocator) std.mem.Allocator.Error!f64 {
+        var n = partials.len;
+        if (n == 0) return 0.0;
+        var hi = partials[n - 1];
+        n -= 1;
+        var lo: f64 = 0.0;
+        while (n > 0) {
+            n -= 1;
+            const x = hi;
+            const y = partials[n];
+            hi = x + y;
+            if (!std.math.isFinite(hi)) {
+                // Overflowed on the final rounding boundary (~MAX_VALUE + 2^970):
+                // halve all partials so the rounding happens safely below 2^1023.
+                return roundScaledHalf(partials, 0, gpa);
+            }
+            lo = y - (hi - x);
+            if (lo != 0.0) break;
+        }
+        if (n > 0 and ((lo < 0.0 and partials[n - 1] < 0.0) or (lo > 0.0 and partials[n - 1] > 0.0))) {
+            const y = lo * 2.0;
+            const x = hi + y;
+            const yr = x - hi;
+            if (y == yr) hi = x;
+        }
+        if (hi == 0.0) return 0.0;
+        return hi;
+    }
+
+    fn roundScaledHalf(partials: []const f64, overflow_units: i64, gpa: std.mem.Allocator) std.mem.Allocator.Error!f64 {
+        var half: ShewchukSum = .{};
+        defer half.deinit(gpa);
+        if (overflow_units != 0) {
+            const step = if (overflow_units > 0) two_1022 else -two_1022;
+            const count: usize = @intCast(@abs(overflow_units));
+            for (0..count) |_| try half.add(gpa, step);
+        }
+        for (partials) |p| {
+            const scaled = if (@abs(p) >= min_normal_x2)
+                p * 0.5
+            else if (p > 0.0)
+                sticky_tiny
+            else
+                -sticky_tiny;
+            try half.add(gpa, scaled);
+        }
+        const r_half = try roundPartials(half.partials.items, gpa);
+        return r_half * 2.0;
+    }
+
+    fn finalize(self: *ShewchukSum, gpa: std.mem.Allocator) std.mem.Allocator.Error!f64 {
+        if (self.overflow != 0) {
+            if (self.overflow >= 4) return std.math.inf(f64);
+            if (self.overflow <= -4) return -std.math.inf(f64);
+            while (self.overflow != 0 and self.partials.items.len > 0) {
+                const top = self.partials.items[self.partials.items.len - 1];
+                if (self.overflow > 0 and top < 0.0) {
+                    self.overflow -= 1;
+                    try self.add(gpa, two_1023);
+                } else if (self.overflow < 0 and top > 0.0) {
+                    self.overflow += 1;
+                    try self.add(gpa, -two_1023);
+                } else {
+                    break;
+                }
+            }
+            if (self.overflow >= 2) return std.math.inf(f64);
+            if (self.overflow <= -2) return -std.math.inf(f64);
+            if (self.overflow != 0) {
+                return roundScaledHalf(self.partials.items, self.overflow, gpa);
+            }
+        }
+        return roundPartials(self.partials.items, gpa);
+    }
+};
+
+fn mathSumPrecise(rt: *Runtime, _: Value, args: []const Value) Error!Value {
+    const items = common.arg(args, 0);
+    const iter = try iterator.getIterator(rt, items);
+
+    var root_buf = [_]Value{ Value.fromObject(iter), .undefined };
+    var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
+    try roots.register(rt);
+    defer roots.unregister(rt);
+
+    const State = enum { minus_zero, finite, plus_infinity, minus_infinity, not_a_number };
+    var state: State = .minus_zero;
+    var sum: ShewchukSum = .{};
+    defer sum.deinit(rt.gpa);
+
+    while (true) {
+        try rt.step();
+        const next_opt = try iterator.iteratorNextVal(rt, iter);
+        const next = next_opt orelse break;
+        root_buf[1] = next;
+
+        if (!next.isNumber()) {
+            const err = rt.throw(.TypeError, &.{.{ .ascii = "Math.sumPrecise requires numbers" }});
+            try iterator.iteratorClose(rt, iter, true);
+            return err;
+        }
+
+        const n = next.asNumber();
+        if (state == .not_a_number) continue;
+        if (std.math.isNan(n)) {
+            state = .not_a_number;
+        } else if (std.math.isPositiveInf(n)) {
+            state = if (state == .minus_infinity) .not_a_number else .plus_infinity;
+        } else if (std.math.isNegativeInf(n)) {
+            state = if (state == .plus_infinity) .not_a_number else .minus_infinity;
+        } else if (state != .plus_infinity and state != .minus_infinity) {
+            if (n == 0.0 and std.math.signbit(n)) {
+                // -0 keeps minus_zero if we haven't seen +0 or any nonzero finite number.
+            } else {
+                state = .finite;
+                if (n != 0.0) {
+                    try sum.add(rt.gpa, n);
+                }
+            }
+        }
+    }
+
+    return switch (state) {
+        .minus_zero => Value.fromNumber(-0.0),
+        .not_a_number => Value.fromNumber(std.math.nan(f64)),
+        .plus_infinity => Value.fromNumber(std.math.inf(f64)),
+        .minus_infinity => Value.fromNumber(-std.math.inf(f64)),
+        .finite => Value.fromNumber(try sum.finalize(rt.gpa)),
+    };
 }
 
 // ---------------------------------------------------------------- Map
@@ -1970,4 +2167,125 @@ fn dateToPrimitive(rt: *Runtime, this: Value, args: []const Value) Error!Value {
         return object.ordinaryToPrimitive(rt, this, .number);
     }
     return rt.throw(.TypeError, &.{.{ .ascii = "Invalid hint" }});
+}
+
+test "Math.f16round, Float16Array, and Math.sumPrecise (vm + treewalk parity)" {
+    const run = @import("../../run.zig");
+    const gpa = std.testing.allocator;
+    const src =
+        \\function eq(a, b, msg) {
+        \\  if (!Object.is(a, b)) throw new Error(msg + ": got " + a + ", want " + b);
+        \\}
+        \\// 1. Math.f16round: IEEE-754 binary16 round-to-nearest-even
+        \\eq(Math.f16round.length, 1, "f16round.length");
+        \\eq(Math.f16round(0), 0, "f16round(+0)");
+        \\eq(Math.f16round(-0), -0, "f16round(-0)");
+        \\eq(Math.f16round(Infinity), Infinity, "f16round(+Inf)");
+        \\eq(Math.f16round(-Infinity), -Infinity, "f16round(-Inf)");
+        \\eq(Math.f16round(NaN), NaN, "f16round(NaN)");
+        \\eq(Math.f16round(1.337), 1.3369140625, "f16round(1.337)");
+        \\eq(Math.f16round(65504), 65504, "f16round(max)");
+        \\eq(Math.f16round(65519.99999999999), 65504, "f16round(below overflow tie)");
+        \\eq(Math.f16round(65520), Infinity, "f16round(overflow tie to Inf)");
+        \\eq(Math.f16round(-1e-10), -0, "f16round(neg underflow to -0)");
+        \\eq(Math.f16round(2 ** -24), 2 ** -24, "f16round(min subnormal)");
+        \\eq(Math.f16round(2 ** -25), 0, "f16round(half min subnormal ties to even 0)");
+        \\eq(Math.f16round(3 * (2 ** -25)), 2 ** -23, "f16round(1.5 min subnormal ties to even 2)");
+        \\eq(Math.f16round(1 + 2 ** -11 + 2 ** -52), 1 + 2 ** -10, "f16round(no double rounding)");
+        \\
+        \\// 2. Float16Array: full %TypedArray%.prototype + structuredClone
+        \\eq(Float16Array.BYTES_PER_ELEMENT, 2, "BYTES_PER_ELEMENT");
+        \\eq(Float16Array.prototype.BYTES_PER_ELEMENT, 2, "proto BYTES_PER_ELEMENT");
+        \\eq(Float16Array.length, 3, "Float16Array.length");
+        \\eq(Float16Array.name, "Float16Array", "Float16Array.name");
+        \\const TA = Object.getPrototypeOf(Int8Array);
+        \\eq(Object.getPrototypeOf(Float16Array), TA, "Float16Array proto");
+        \\const f16 = new Float16Array([1.337, -0, 65504, 65520, NaN]);
+        \\eq(f16.byteLength, 10, "byteLength");
+        \\eq(f16.length, 5, "length");
+        \\eq(f16[0], 1.3369140625, "f16[0]");
+        \\eq(f16[1], -0, "f16[1]");
+        \\eq(f16[2], 65504, "f16[2]");
+        \\eq(f16[3], Infinity, "f16[3]");
+        \\eq(f16[4], NaN, "f16[4]");
+        \\eq(Object.prototype.toString.call(f16), "[object Float16Array]", "toStringTag");
+        \\eq(f16 instanceof Float16Array, true, "instanceof Float16Array");
+        \\eq(f16 instanceof TA, true, "instanceof TypedArray");
+        \\eq(Float16Array.from([3, 1, 2]).sort().join(","), "1,2,3", "from+sort");
+        \\eq(Float16Array.of(1, 2, 3).toReversed().with(1, 9).join(","), "3,9,1", "of+toReversed+with");
+        \\const sub = f16.subarray(1, 4);
+        \\const cloned = structuredClone(sub);
+        \\eq(cloned instanceof Float16Array, true, "structuredClone instanceof");
+        \\eq(cloned.length, 3, "structuredClone length");
+        \\eq(cloned[0], -0, "structuredClone[0]");
+        \\eq(cloned[1], 65504, "structuredClone[1]");
+        \\eq(cloned[2], Infinity, "structuredClone[2]");
+        \\eq(cloned.buffer !== sub.buffer, true, "structuredClone new buffer");
+        \\
+        \\// 3. Math.sumPrecise: Shewchuk exact summation
+        \\eq(Math.sumPrecise.length, 1, "sumPrecise.length");
+        \\eq(Math.sumPrecise([]), -0, "empty -> -0");
+        \\eq(Math.sumPrecise([-0, -0]), -0, "[-0,-0] -> -0");
+        \\eq(Math.sumPrecise([-0, 0]), 0, "[-0,+0] -> +0");
+        \\eq(Math.sumPrecise([1, -1]), 0, "[1,-1] -> +0");
+        \\eq(Math.sumPrecise([-0, 1, -1]), 0, "[-0,1,-1] -> +0");
+        \\eq(Math.sumPrecise([1e20, 0.1, -1e20]), 0.1, "cancellation");
+        \\eq(Math.sumPrecise([1e-100, 1, -1]), 1e-100, "small survives");
+        \\eq(Math.sumPrecise([1, 2 ** -53]), 1, "halfway tie to even");
+        \\eq(Math.sumPrecise([1, 2 ** -53, Number.MIN_VALUE]), 1 + 2 ** -52, "halfway + min -> up");
+        \\eq(Math.sumPrecise([1, 2 ** -53, -Number.MIN_VALUE]), 1, "halfway - min -> down");
+        \\eq(Math.sumPrecise([1 + 2 ** -52, 2 ** -53]), 1 + 2 ** -51, "odd halfway -> up");
+        \\eq(Math.sumPrecise([Number.MAX_VALUE, Number.MAX_VALUE, -Number.MAX_VALUE]), Number.MAX_VALUE, "overflow cancel 1");
+        \\eq(Math.sumPrecise([Number.MAX_VALUE, Number.MAX_VALUE, -Number.MAX_VALUE, -Number.MAX_VALUE]), 0, "overflow cancel 2");
+        \\eq(Math.sumPrecise([Number.MAX_VALUE, 2 ** 970]), Infinity, "overflow tie -> Inf");
+        \\eq(Math.sumPrecise([Number.MAX_VALUE, 2 ** 970, -Number.MIN_VALUE]), Number.MAX_VALUE, "overflow tie - min -> MAX_VALUE");
+        \\eq(Math.sumPrecise([Infinity, 1]), Infinity, "+Inf");
+        \\eq(Math.sumPrecise([-Infinity, 1]), -Infinity, "-Inf");
+        \\eq(Math.sumPrecise([Infinity, -Infinity]), NaN, "+Inf + -Inf -> NaN");
+        \\eq(Math.sumPrecise([NaN, Infinity]), NaN, "NaN + Inf -> NaN");
+        \\
+        \\// IteratorClose on non-number even after seeing NaN
+        \\let closed = false;
+        \\const badIter = {
+        \\  i: 0,
+        \\  [Symbol.iterator]() { return this; },
+        \\  next() {
+        \\    const vals = [NaN, "oops", 1];
+        \\    if (this.i < vals.length) return { value: vals[this.i++], done: false };
+        \\    return { value: undefined, done: true };
+        \\  },
+        \\  return() { closed = true; return { value: undefined, done: true }; }
+        \\};
+        \\let threwType = false;
+        \\try { Math.sumPrecise(badIter); } catch (e) { threwType = e instanceof TypeError; }
+        \\eq(threwType, true, "non-number throws TypeError");
+        \\eq(closed, true, "IteratorClose called");
+        \\print("OK");
+    ;
+
+    for ([_]run.Engine{ .vm, .treewalk }) |engine| {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: std.Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+        const code = try run.runSource(gpa, "float16_sum_precise_test.js", src, .{}, .{ .mode = .normal, .engine = engine }, &out.writer, &err.writer);
+        try std.testing.expectEqualStrings("", err.written());
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expectEqualStrings("OK\n", out.written());
+    }
+
+    // Step-budget accounting: infinite iterator stops with LimitExceeded(steps)
+    const inf_src =
+        \\function* inf() { while (true) yield 1; }
+        \\Math.sumPrecise(inf());
+    ;
+    for ([_]run.Engine{ .vm, .treewalk }) |engine| {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: std.Io.Writer.Allocating = .init(gpa);
+        defer err.deinit();
+        const code = try run.runSource(gpa, "sum_precise_limit.js", inf_src, .{ .max_steps = 500 }, .{ .mode = .normal, .engine = engine }, &out.writer, &err.writer);
+        try std.testing.expect(code != 0);
+        try std.testing.expect(std.mem.indexOf(u8, err.written(), "LimitExceeded") != null);
+    }
 }

@@ -125,8 +125,9 @@ fn allocateUint8Array(rt: *Runtime, len: usize) Error!*Object {
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
+    const proto = try builtins.typedArrayPrototype(rt, .uint8);
     return rt.heap.newTypedArray(
-        vr.typed_array_prototypes[@backingInt(heap_mod.TypedArrayKind.uint8)],
+        proto,
         ab,
         .uint8,
         0,

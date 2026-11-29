@@ -1285,7 +1285,7 @@ pub fn instanceOf(rt: *Runtime, lhs: Value, rhs: Value) Error!bool {
             } else if (rhs.isNative()) {
                 const n = rhs.asNative();
                 const is_views_ns = if (n.namespace) |ns| switch (ns) {
-                    .array_buffer, .data_view, .typed_array, .int8_array, .uint8_array, .uint8_clamped_array, .int16_array, .uint16_array, .int32_array, .uint32_array, .float32_array, .float64_array, .bigint64_array, .biguint64_array => true,
+                    .array_buffer, .data_view, .typed_array, .int8_array, .uint8_array, .uint8_clamped_array, .int16_array, .uint16_array, .int32_array, .uint32_array, .float16_array, .float32_array, .float64_array, .bigint64_array, .biguint64_array => true,
                     else => false,
                 } else false;
                 if (!is_views_ns) {
@@ -1755,6 +1755,7 @@ pub fn readTypedArrayNumber(ta: heap_mod.TypedArrayState, idx: usize) Value {
         .uint16 => @floatFromInt(std.mem.readInt(u16, data[off..][0..2], native_endian)),
         .int32 => @floatFromInt(std.mem.readInt(i32, data[off..][0..4], native_endian)),
         .uint32 => @floatFromInt(std.mem.readInt(u32, data[off..][0..4], native_endian)),
+        .float16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, data[off..][0..2], native_endian)))),
         .float32 => @floatCast(@as(f32, @bitCast(std.mem.readInt(u32, data[off..][0..4], native_endian)))),
         .float64 => @bitCast(std.mem.readInt(u64, data[off..][0..8], native_endian)),
         .bigint64, .biguint64 => unreachable,
@@ -1793,6 +1794,10 @@ pub fn writeTypedArrayNumber(ta: heap_mod.TypedArrayState, idx: usize, n: f64) v
         .uint16 => std.mem.writeInt(u16, data[off..][0..2], @truncate(ops.toUint32(n)), native_endian),
         .int32 => std.mem.writeInt(i32, data[off..][0..4], ops.toInt32(n), native_endian),
         .uint32 => std.mem.writeInt(u32, data[off..][0..4], ops.toUint32(n), native_endian),
+        .float16 => {
+            const f: f16 = @floatCast(n);
+            std.mem.writeInt(u16, data[off..][0..2], @bitCast(f), native_endian);
+        },
         .float32 => {
             const f: f32 = @floatCast(n);
             std.mem.writeInt(u32, data[off..][0..4], @bitCast(f), native_endian);

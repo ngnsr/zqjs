@@ -30,7 +30,7 @@ fn key(rt: *Runtime, comptime n: Name) Error!object.Key {
     return object.namedAtom(a);
 }
 
-pub fn register(rt: *Runtime, r: *const builtins.Realm) Error!void {
+pub fn register(rt: *Runtime, r: *builtins.Realm) Error!void {
     try common.immutableConstant(rt, r.regexp_namespace, "prototype", Value.fromObject(r.regexp_prototype));
     try common.constant(rt, r.regexp_prototype, "constructor", Value.fromNative(&builtins.regexp_global));
     try common.method(rt, r.regexp_namespace, "escape", &regexp_escape);
@@ -68,6 +68,12 @@ pub fn register(rt: *Runtime, r: *const builtins.Realm) Error!void {
         .enumerable = false,
     });
     try object.defineAccessor(rt, Value.fromObject(r.regexp_namespace), .{ .symbol = r.sym_species }, Value.fromNative(&common.species_getter), false, false);
+
+    // Capture clean RegExp.prototype version and fixed dict slots for O(1) fast-path guards.
+    const exec_atom = try rt.heap.internAscii("exec");
+    r.regexp_proto_clean_version = r.regexp_prototype.dict_version;
+    r.regexp_exec_slot = @intCast(r.regexp_prototype.props.dict.getIndex(heap_mod.PropKey.fromAtom(exec_atom)).?);
+    r.regexp_sym_replace_slot = @intCast(r.regexp_prototype.props.dict.getIndex(heap_mod.PropKey.fromSymbol(r.sym_replace)).?);
 }
 
 const regexp_exec: Native = .{ .name = "exec", .length = 1, .call = regexpExec };
@@ -879,7 +885,276 @@ fn expandGenericReplacement(
     }
 }
 
-fn regexpSymReplace(rt: *Runtime, this: Value, args: []const Value) Error!Value {
+pub fn isCleanRegExpForStringReplace(r: *const builtins.Realm, rx_obj: *const Object) bool {
+    if (rx_obj.kind != .regexp) return false;
+    if (rx_obj.proto != r.regexp_prototype) return false;
+    if (rx_obj.props != .shaped or rx_obj.props.shaped.shape != null) return false;
+    const rp = r.regexp_prototype;
+    if (rp.props != .dict or rp.dict_version != r.regexp_proto_clean_version) return false;
+    const sym_rep = rp.props.dict.values()[r.regexp_sym_replace_slot].value;
+    return sym_rep.isNative() and sym_rep.asNative() == &regexp_sym_replace;
+}
+
+fn isCleanRegExpForReplace(r: *const builtins.Realm, rx_obj: *const Object) bool {
+    if (rx_obj.kind != .regexp) return false;
+    if (rx_obj.proto != r.regexp_prototype) return false;
+    if (rx_obj.props != .shaped or rx_obj.props.shaped.shape != null) return false;
+    const rp = r.regexp_prototype;
+    if (rp.props != .dict or rp.dict_version != r.regexp_proto_clean_version) return false;
+    const exec_val = rp.props.dict.values()[r.regexp_exec_slot].value;
+    if (!exec_val.isNative() or exec_val.asNative() != &regexp_exec) return false;
+    const re = rx_obj.kind.regexp;
+    if (re.global) return rx_obj.regexp_last_index_writable;
+    if (!re.last_index.isNumber()) return false;
+    if (re.program.flags.sticky and !rx_obj.regexp_last_index_writable) return false;
+    return true;
+}
+
+fn expandRegExpReplacementFast(
+    rt: *Runtime,
+    out: *std.ArrayList(u16),
+    s_units: []const u16,
+    captures: []const ?regex.Range,
+    named_groups: []const regex.NamedGroup,
+    repl_units: []const u16,
+) Error!void {
+    const full = captures[0].?;
+    const m = captures.len - 1;
+    var i: usize = 0;
+    while (i < repl_units.len) {
+        const dollar = std.mem.indexOfScalarPos(u16, repl_units, i, '$') orelse {
+            try common.appendUnits(rt, out, repl_units[i..]);
+            return;
+        };
+        if (dollar > i) {
+            try common.appendUnits(rt, out, repl_units[i..dollar]);
+        }
+        i = dollar;
+        if (i + 1 < repl_units.len) {
+            const next = repl_units[i + 1];
+            switch (next) {
+                '$' => {
+                    try common.appendUnits(rt, out, &.{'$'});
+                    i += 2;
+                    continue;
+                },
+                '&' => {
+                    try common.appendUnits(rt, out, s_units[full.start..full.end]);
+                    i += 2;
+                    continue;
+                },
+                '`' => {
+                    try common.appendUnits(rt, out, s_units[0..full.start]);
+                    i += 2;
+                    continue;
+                },
+                '\'' => {
+                    try common.appendUnits(rt, out, s_units[full.end..]);
+                    i += 2;
+                    continue;
+                },
+                '<' => {
+                    if (named_groups.len > 0) {
+                        if (std.mem.indexOfScalarPos(u16, repl_units, i + 2, '>')) |close_idx| {
+                            const gname = repl_units[i + 2 .. close_idx];
+                            for (named_groups) |ng| {
+                                if (std.mem.eql(u16, ng.name, gname)) {
+                                    if (captures[ng.capture_index]) |rng| {
+                                        try common.appendUnits(rt, out, s_units[rng.start..rng.end]);
+                                    }
+                                    break;
+                                }
+                            }
+                            i = close_idx + 1;
+                            continue;
+                        }
+                    }
+                },
+                '0'...'9' => {
+                    const d1: usize = next - '0';
+                    if (i + 2 < repl_units.len and repl_units[i + 2] >= '0' and repl_units[i + 2] <= '9') {
+                        const d2: usize = repl_units[i + 2] - '0';
+                        const nn = d1 * 10 + d2;
+                        if (nn >= 1 and nn <= m) {
+                            if (captures[nn]) |rng| try common.appendUnits(rt, out, s_units[rng.start..rng.end]);
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    if (d1 >= 1 and d1 <= m) {
+                        if (captures[d1]) |rng| try common.appendUnits(rt, out, s_units[rng.start..rng.end]);
+                        i += 2;
+                        continue;
+                    }
+                },
+                else => {},
+            }
+        }
+        try common.appendUnits(rt, out, &.{'$'});
+        i += 1;
+    }
+}
+
+fn regexpSymReplaceFast(
+    rt: *Runtime,
+    rx_obj: *Object,
+    s: *const heap_mod.String,
+    s_val: Value,
+    repl_arg: Value,
+    repl_str: ?*const heap_mod.String,
+    functional: bool,
+    scratch_root: *Value,
+) Error!Value {
+    const re = rx_obj.kind.regexp;
+    const prog = &re.program;
+    const is_global = re.global;
+    const is_sticky = prog.flags.sticky;
+    const full_unicode = prog.flags.isUnicodeMode();
+    const cap_len = @as(usize, prog.capture_count) + 1;
+
+    var search_pos: usize = 0;
+    if (is_global) {
+        rt.heap.storeRegExpLastIndex(rx_obj, Value.fromNumber(0));
+    } else if (is_sticky) {
+        const li = re.last_index.asNumber();
+        if (std.math.isNan(li) or li <= 0.0) {
+            search_pos = 0;
+        } else if (li > @as(f64, @floatFromInt(s.units.len))) {
+            rt.heap.storeRegExpLastIndex(rx_obj, Value.fromNumber(0));
+            return s_val;
+        } else {
+            search_pos = @intFromFloat(@trunc(li));
+        }
+    }
+
+    var stack_caps: [STACK_CAPTURES_LEN]?regex.Range = undefined;
+    const captures = if (cap_len <= stack_caps.len)
+        stack_caps[0..cap_len]
+    else
+        try rt.gpa.alloc(?regex.Range, cap_len);
+    defer if (cap_len > stack_caps.len) rt.gpa.free(captures);
+
+    if (!functional) {
+        const repl_units = repl_str.?.units;
+        var out: std.ArrayList(u16) = .empty;
+        defer out.deinit(rt.gpa);
+        var matched_any = false;
+        var next_src_pos: usize = 0;
+
+        while (true) {
+            if (search_pos > s.units.len) {
+                if (is_global or is_sticky) rt.heap.storeRegExpLastIndex(rx_obj, Value.fromNumber(0));
+                break;
+            }
+            const matched = try runRegExpMatcher(rt, prog, s.units, @intCast(search_pos), captures);
+            if (!matched) {
+                if (is_global or is_sticky) rt.heap.storeRegExpLastIndex(rx_obj, Value.fromNumber(0));
+                break;
+            }
+            if (!matched_any) {
+                matched_any = true;
+                try out.ensureTotalCapacity(rt.gpa, s.units.len);
+            }
+            const full = captures[0].?;
+            try common.appendUnits(rt, &out, s.units[next_src_pos..full.start]);
+            try expandRegExpReplacementFast(rt, &out, s.units, captures, prog.named_groups, repl_units);
+            next_src_pos = full.end;
+            if (!is_global) {
+                if (is_sticky) rt.heap.storeRegExpLastIndex(rx_obj, Value.fromNumber(@floatFromInt(full.end)));
+                break;
+            }
+            if (full.start == full.end) {
+                search_pos = advanceStringIndex(s.units, full.end, full_unicode);
+            } else {
+                search_pos = full.end;
+            }
+        }
+        if (!matched_any) return s_val;
+        if (next_src_pos < s.units.len) {
+            try common.appendUnits(rt, &out, s.units[next_src_pos..]);
+        }
+        return Value.fromString(try rt.heap.newString(&.{.{ .utf16 = out.items }}));
+    }
+
+    // Functional replacement: per ES2025, collect all matches (and finalize lastIndex)
+    // before invoking the replacement callback.
+    var all_caps: std.ArrayList(?regex.Range) = .empty;
+    defer all_caps.deinit(rt.gpa);
+
+    while (true) {
+        if (search_pos > s.units.len) {
+            if (is_global or is_sticky) rt.heap.storeRegExpLastIndex(rx_obj, Value.fromNumber(0));
+            break;
+        }
+        const matched = try runRegExpMatcher(rt, prog, s.units, @intCast(search_pos), captures);
+        if (!matched) {
+            if (is_global or is_sticky) rt.heap.storeRegExpLastIndex(rx_obj, Value.fromNumber(0));
+            break;
+        }
+        try all_caps.appendSlice(rt.gpa, captures);
+        if (!is_global) {
+            if (is_sticky) rt.heap.storeRegExpLastIndex(rx_obj, Value.fromNumber(@floatFromInt(captures[0].?.end)));
+            break;
+        }
+        const full = captures[0].?;
+        if (full.start == full.end) {
+            search_pos = advanceStringIndex(s.units, full.end, full_unicode);
+        } else {
+            search_pos = full.end;
+        }
+    }
+
+    if (all_caps.items.len == 0) return s_val;
+
+    const named_groups = prog.named_groups;
+    const has_named = named_groups.len > 0;
+    const argc = cap_len + 2 + @as(usize, if (has_named) 1 else 0);
+    var stack_cb_args: [16]Value = undefined;
+    const cb_args = if (argc <= stack_cb_args.len)
+        stack_cb_args[0..argc]
+    else
+        try rt.gpa.alloc(Value, argc);
+    defer if (argc > stack_cb_args.len) rt.gpa.free(cb_args);
+    @memset(cb_args, .undefined);
+    var cb_roots: rt_mod.ValueRoots = .{ .values = cb_args };
+    try cb_roots.register(rt);
+    defer cb_roots.unregister(rt);
+
+    var out: std.ArrayList(u16) = .empty;
+    defer out.deinit(rt.gpa);
+    try out.ensureTotalCapacity(rt.gpa, s.units.len);
+    var next_src_pos: usize = 0;
+
+    const match_count = all_caps.items.len / cap_len;
+    for (0..match_count) |mi| {
+        const m_caps = all_caps.items[mi * cap_len .. (mi + 1) * cap_len];
+        const full = m_caps[0].?;
+        @memset(cb_args, .undefined);
+        for (m_caps, 0..) |maybe_rng, idx| {
+            if (maybe_rng) |rng| {
+                cb_args[idx] = Value.fromString(try rt.heap.newString(&.{.{ .utf16 = s.units[rng.start..rng.end] }}));
+            }
+        }
+        cb_args[cap_len] = Value.fromNumber(@floatFromInt(full.start));
+        cb_args[cap_len + 1] = s_val;
+        if (has_named) {
+            cb_args[cap_len + 2] = Value.fromObject(try buildMatchGroupsObject(rt, named_groups, s.units, m_caps));
+        }
+        const call_res = try rt.callCallable(repl_arg, .undefined, cb_args);
+        scratch_root.* = call_res;
+        const replacement_s = try common.toStringObj(rt, call_res);
+        scratch_root.* = Value.fromString(replacement_s);
+        try common.appendUnits(rt, &out, s.units[next_src_pos..full.start]);
+        try common.appendUnits(rt, &out, replacement_s.units);
+        next_src_pos = full.end;
+    }
+    if (next_src_pos < s.units.len) {
+        try common.appendUnits(rt, &out, s.units[next_src_pos..]);
+    }
+    return Value.fromString(try rt.heap.newString(&.{.{ .utf16 = out.items }}));
+}
+
+pub fn regexpSymReplace(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     if (!this.isObjectLike()) {
         return rt.throw(.TypeError, &.{.{ .ascii = "RegExp.prototype[Symbol.replace] called on non-object" }});
     }
@@ -899,6 +1174,11 @@ fn regexpSymReplace(rt: *Runtime, this: Value, args: []const Value) Error!Value 
         break :blk rs;
     } else null;
 
+    const r = try builtins.realm(rt);
+    if (this.isObject() and isCleanRegExpForReplace(r, this.asObject())) {
+        return regexpSymReplaceFast(rt, this.asObject(), s, s_val, repl_arg, repl_str, functional, &root_buf[6]);
+    }
+
     const flags_val = try object.get(rt, this, try key(rt, .flags));
     const flags_s = try common.toStringObj(rt, flags_val);
     root_buf[5] = Value.fromString(flags_s);
@@ -910,7 +1190,6 @@ fn regexpSymReplace(rt: *Runtime, this: Value, args: []const Value) Error!Value 
         try object.setStrict(rt, this, try key(rt, .lastIndex), Value.fromNumber(0));
     }
 
-    const r = try builtins.realm(rt);
     const results = try rt.heap.newArray(r.array_prototype);
     root_buf[6] = Value.fromObject(results);
 

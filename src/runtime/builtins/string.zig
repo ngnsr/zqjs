@@ -662,6 +662,15 @@ fn stringReplaceImpl(rt: *Runtime, this: Value, args: []const Value, _: []const 
     }
     const search_arg = common.arg(args, 0);
     if (search_arg.isObjectLike()) {
+        if (!is_all and search_arg.isObject()) {
+            const rx_obj = search_arg.asObject();
+            if (rx_obj.kind == .regexp) {
+                const r = try builtins.realm(rt);
+                if (regexp.isCleanRegExpForStringReplace(r, rx_obj)) {
+                    return regexp.regexpSymReplace(rt, search_arg, &.{ this, common.arg(args, 1) });
+                }
+            }
+        }
         if (is_all and try regexp.isRegExp(rt, search_arg)) {
             const flags_val = try object.get(rt, search_arg, try object.named(rt, "flags"));
             if (flags_val.isUndefined() or flags_val.isNull()) {

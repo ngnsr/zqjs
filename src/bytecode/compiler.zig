@@ -185,7 +185,7 @@ const Shared = struct {
                 c.markSlotInit(sl);
             }
         }
-        const completes = try c.statementsImpl(body, .{ .start = 0, .end = 0 }, kind == .script and s.options.repl);
+        const completes = try c.statementsImpl(body, .{ .start = 0, .end = 0 }, kind == .script and s.options.repl, kind == .function);
         if (completes) switch (kind) {
             .script => if (s.options.top_level_await) {
                 try c.emit(.push_undefined, &.{});
@@ -563,20 +563,22 @@ const Compiler = struct {
     }
 
     fn statements(c: *Compiler, stmts: []const ast.Stmt, span: ast.Span) Error!bool {
-        return c.statementsImpl(stmts, span, false);
+        return c.statementsImpl(stmts, span, false, false);
     }
 
-    fn statementsImpl(c: *Compiler, stmts: []const ast.Stmt, span: ast.Span, repl_top: bool) Error!bool {
+    fn statementsImpl(c: *Compiler, stmts: []const ast.Stmt, span: ast.Span, repl_top: bool, is_fn_body: bool) Error!bool {
         c.span = span;
         const is_module_top = c.function == 0 and c.s.options.is_module;
         const saved_init = c.init_slots;
         defer c.init_slots = saved_init;
 
         // Inside nested loops/blocks, skip dead `clear_local` for leading simple
-        // non-captured `let`/`const` declarations whose pure initializers cannot
-        // observe TDZ (M54).
+        // non-captured `let`/`const` declarations whose pure, non-allocating initializers
+        // cannot observe TDZ or trigger GC while the previous iteration's value is in the slot (M54).
+        // At a function's top-level body (`is_fn_body`), `enterCall`/`initLocalsSlow` already
+        // zeroed all non-parameter slots to `.uninit`, so every non-captured `clear_local` is dead.
         var skip_clear_prefix: usize = 0;
-        if (c.controls.items.len > 0) {
+        if (!is_fn_body and c.controls.items.len > 0) {
             var has_hoisted = false;
             for (stmts) |s| switch (s.data) {
                 .function, .class => {
@@ -631,7 +633,7 @@ const Compiler = struct {
 
         for (stmts, 0..) |s, si| switch (s.data) {
             .declaration => |decl| if (decl.kind != .@"var" and si >= skip_clear_prefix) {
-                for (decl.declarators) |d| try c.enterPatternBindings(d.pattern);
+                for (decl.declarators) |d| try c.enterPatternBindingsImpl(d.pattern, is_fn_body);
             },
             .function => |f| {
                 const b = c.binding(f.name.?.binding);
@@ -677,16 +679,26 @@ const Compiler = struct {
     }
 
     fn enterPatternBindings(c: *Compiler, pat: *const ast.Pattern) Error!void {
+        return c.enterPatternBindingsImpl(pat, false);
+    }
+
+    fn enterPatternBindingsImpl(c: *Compiler, pat: *const ast.Pattern, slots_already_uninit: bool) Error!void {
         switch (pat.data) {
-            .binding => |d| try c.enterBinding(d.binding),
+            .binding => |d| {
+                if (slots_already_uninit and c.binding(d.binding).repl_index == null and c.binding(d.binding).global_name == null and !c.binding(d.binding).captured) {
+                    c.clearSlotInit(c.slotOf(d.binding));
+                    return;
+                }
+                try c.enterBinding(d.binding);
+            },
             .target => {},
             .array => |arr| {
-                for (arr.elems) |maybe| if (maybe) |el| try c.enterPatternBindings(el.pattern);
-                if (arr.rest) |r| try c.enterPatternBindings(r);
+                for (arr.elems) |maybe| if (maybe) |el| try c.enterPatternBindingsImpl(el.pattern, slots_already_uninit);
+                if (arr.rest) |r| try c.enterPatternBindingsImpl(r, slots_already_uninit);
             },
             .object => |obj| {
-                for (obj.props) |pr| try c.enterPatternBindings(pr.pattern);
-                if (obj.rest) |r| try c.enterPatternBindings(r);
+                for (obj.props) |pr| try c.enterPatternBindingsImpl(pr.pattern, slots_already_uninit);
+                if (obj.rest) |r| try c.enterPatternBindingsImpl(r, slots_already_uninit);
             },
         }
     }
@@ -703,7 +715,7 @@ const Compiler = struct {
         return slot < 64 and (c.init_slots & (@as(u64, 1) << @intCast(slot))) != 0;
     }
 
-    /// True if `e` is a side-effect-free expression that cannot read any binding in `pending_slots`.
+    /// True if `e` is a side-effect-free, non-allocating expression that cannot read any binding in `pending_slots`.
     fn isPureNoPendingTdz(c: *const Compiler, e: *const ast.Expr, pending_slots: u64) bool {
         return switch (e.data) {
             .number, .string, .boolean, .null, .bigint => true,
@@ -804,16 +816,18 @@ const Compiler = struct {
             },
             .@"try" => |t| return c.compileTry(t, s.span),
             .@"if" => |i| {
-                const to_else = try c.jumpIfFalseExpr(i.cond);
+                var to_else: std.ArrayList(u32) = .empty;
+                defer to_else.deinit(c.s.gpa);
+                try c.compileJumpIfFalse(i.cond, &to_else);
                 const saved_init = c.init_slots;
                 const then_completes = try c.stmt(i.then.*);
                 c.init_slots = saved_init;
                 const e = i.@"else" orelse {
-                    c.patch(to_else, c.here());
+                    c.patchAll(to_else.items, c.here());
                     return true;
                 };
                 const to_end = if (then_completes) try c.jumpForward(.jump) else null;
-                c.patch(to_else, c.here());
+                c.patchAll(to_else.items, c.here());
                 const else_completes = try c.stmt(e.*);
                 c.init_slots = saved_init;
                 if (to_end) |j| c.patch(j, c.here());
@@ -828,9 +842,11 @@ const Compiler = struct {
                 c.attachLabelsToLoop(&loop);
                 c.attachLabelsToLoop(&loop);
                 const top = c.here();
-                const to_end = try c.jumpIfFalseExpr(w.cond);
+                var to_end: std.ArrayList(u32) = .empty;
+                defer to_end.deinit(c.s.gpa);
+                try c.compileJumpIfFalse(w.cond, &to_end);
                 if (try c.loopBody(&loop, w.body.*)) try c.emit(.jump, &.{top});
-                c.patch(to_end, c.here());
+                c.patchAll(to_end.items, c.here());
                 for (loop.continues.items) |j| c.patch(j, top);
                 for (loop.breaks.items) |j| c.patch(j, c.here());
                 return true; // the condition can be false
@@ -878,7 +894,9 @@ const Compiler = struct {
                 c.attachLabelsToLoop(&loop);
                 c.attachLabelsToLoop(&loop);
                 const top = c.here();
-                const to_end = if (f.cond) |cond| try c.jumpIfFalseExpr(cond) else null;
+                var to_end: std.ArrayList(u32) = .empty;
+                defer to_end.deinit(c.s.gpa);
+                if (f.cond) |cond| try c.compileJumpIfFalse(cond, &to_end);
                 const body_completes = try c.loopBody(&loop, f.body.*);
                 // `continue` lands on the copy and the update, which still run (as in treewalk).
                 if (body_completes or loop.continues.items.len > 0) {
@@ -887,9 +905,9 @@ const Compiler = struct {
                     if (f.update) |u| try c.exprDiscard(u);
                     try c.emit(.jump, &.{top});
                 }
-                if (to_end) |j| c.patch(j, c.here());
+                c.patchAll(to_end.items, c.here());
                 for (loop.breaks.items) |j| c.patch(j, c.here());
-                return to_end != null or loop.breaks.items.len > 0;
+                return f.cond != null or loop.breaks.items.len > 0;
             },
             .for_of => |f| {
                 const saved_init = c.init_slots;
@@ -1767,12 +1785,13 @@ const Compiler = struct {
             },
             .conditional => |cond| {
                 // cond; jump_if_false else_lbl; then_expr; jump end; else_lbl: else_expr; end:
-                try c.expr(cond.cond);
-                const to_else = try c.jumpForward(.jump_if_false);
+                var to_else: std.ArrayList(u32) = .empty;
+                defer to_else.deinit(c.s.gpa);
+                try c.compileJumpIfFalse(cond.cond, &to_else);
                 try c.expr(cond.then_expr);
                 const to_end = try c.jumpForward(.jump);
                 c.depth -= 1; // else_expr starts at the pre-branch stack depth
-                c.patch(to_else, c.here());
+                c.patchAll(to_else.items, c.here());
                 try c.expr(cond.else_expr);
                 c.patch(to_end, c.here());
             },
@@ -2635,34 +2654,64 @@ const Compiler = struct {
         try c.emit(.pop, &.{});
     }
 
-    /// Evaluates condition `e` and emits a forward conditional jump taken when falsy,
-    /// fusing relational/strict-equality ops into `*_jump_if_false` (M52/M53) and
-    /// `local op num_const` into `*_local_const_jif` (M57).
-    fn jumpIfFalseExpr(c: *Compiler, e: *const ast.Expr) Error!u32 {
+    fn patchAll(c: *Compiler, jumps: []const u32, target: u32) void {
+        for (jumps) |j| c.patch(j, target);
+    }
+
+    fn tryEmitLocalConstJif(c: *Compiler, lhs: *const ast.Expr, rhs: *const ast.Expr, op: Op) Error!?u32 {
+        if (lhs.data != .identifier) return null;
+        const lref = lhs.data.identifier;
+        if (c.s.res.refs[lref.id] != .local) return null;
+        const lb = c.s.res.refs[lref.id].local;
+        if (c.binding(lb).captured) return null;
+        const ls = c.slotOf(lb);
+        if (!c.isSlotInit(ls)) return null;
+        const k: u32 = switch (rhs.data) {
+            .number => |n| try c.number(n),
+            .string => |units| if (op == .strict_eq_local_const_jif or op == .strict_ne_local_const_jif)
+                try c.string(units)
+            else
+                return null,
+            else => return null,
+        };
+        const target_pos = c.here() + 1;
+        try c.emit(op, &.{ 0, ls, k });
+        return target_pos;
+    }
+
+    /// Evaluates condition `e` and appends forward jump sites taken when falsy,
+    /// short-circuiting `&&`, `||`, and `!` without `dup`/`pop` and fusing
+    /// relational/strict-equality ops into `*_jump_if_false` / `*_local_const_jif`.
+    fn compileJumpIfFalse(c: *Compiler, e: *const ast.Expr, false_jumps: *std.ArrayList(u32)) Error!void {
+        if (e.data == .unary and e.data.unary.op == .not) {
+            return c.compileJumpIfTrue(e.data.unary.operand, false_jumps);
+        }
         if (e.data == .binary) {
             const b = e.data.binary;
-            if (b.lhs.data == .identifier and b.rhs.data == .number) {
-                const lref = b.lhs.data.identifier;
-                if (c.s.res.refs[lref.id] == .local) {
-                    const lb = c.s.res.refs[lref.id].local;
-                    if (!c.binding(lb).captured) {
-                        const ls = c.slotOf(lb);
-                        if (c.isSlotInit(ls)) {
-                            const lc_op: ?Op = switch (b.op) {
-                                .lt => .lt_local_const_jif,
-                                .le => .le_local_const_jif,
-                                .strict_eq => .strict_eq_local_const_jif,
-                                .strict_ne => .strict_ne_local_const_jif,
-                                else => null,
-                            };
-                            if (lc_op) |fop| {
-                                const k = try c.constant(Value.fromNumber(b.rhs.data.number));
-                                const target_pos = c.here() + 1;
-                                try c.emit(fop, &.{ 0, ls, k });
-                                return target_pos;
-                            }
-                        }
-                    }
+            if (b.op == .logical_and) {
+                try c.compileJumpIfFalse(b.lhs, false_jumps);
+                try c.compileJumpIfFalse(b.rhs, false_jumps);
+                return;
+            }
+            if (b.op == .logical_or) {
+                var true_jumps: std.ArrayList(u32) = .empty;
+                defer true_jumps.deinit(c.s.gpa);
+                try c.compileJumpIfTrue(b.lhs, &true_jumps);
+                try c.compileJumpIfFalse(b.rhs, false_jumps);
+                c.patchAll(true_jumps.items, c.here());
+                return;
+            }
+            const lc_op: ?Op = switch (b.op) {
+                .lt => .lt_local_const_jif,
+                .le => .le_local_const_jif,
+                .strict_eq => .strict_eq_local_const_jif,
+                .strict_ne => .strict_ne_local_const_jif,
+                else => null,
+            };
+            if (lc_op) |fop| {
+                if (try c.tryEmitLocalConstJif(b.lhs, b.rhs, fop)) |j| {
+                    try false_jumps.append(c.s.gpa, j);
+                    return;
                 }
             }
             const fused: ?Op = switch (b.op) {
@@ -2677,11 +2726,51 @@ const Compiler = struct {
             if (fused) |fop| {
                 try c.expr(b.lhs);
                 try c.expr(b.rhs);
-                return c.jumpForward(fop);
+                try false_jumps.append(c.s.gpa, try c.jumpForward(fop));
+                return;
             }
         }
         try c.expr(e);
-        return c.jumpForward(.jump_if_false);
+        try false_jumps.append(c.s.gpa, try c.jumpForward(.jump_if_false));
+    }
+
+    /// Evaluates condition `e` and appends forward jump sites taken when truthy.
+    /// Strict equality (`===`/`!==`) is inverted safely (handles NaN and -0);
+    /// relational ops are NOT inverted because NaN makes both `a < b` and `a >= b` false.
+    fn compileJumpIfTrue(c: *Compiler, e: *const ast.Expr, true_jumps: *std.ArrayList(u32)) Error!void {
+        if (e.data == .unary and e.data.unary.op == .not) {
+            return c.compileJumpIfFalse(e.data.unary.operand, true_jumps);
+        }
+        if (e.data == .binary) {
+            const b = e.data.binary;
+            if (b.op == .logical_or) {
+                try c.compileJumpIfTrue(b.lhs, true_jumps);
+                try c.compileJumpIfTrue(b.rhs, true_jumps);
+                return;
+            }
+            if (b.op == .logical_and) {
+                var false_jumps: std.ArrayList(u32) = .empty;
+                defer false_jumps.deinit(c.s.gpa);
+                try c.compileJumpIfFalse(b.lhs, &false_jumps);
+                try c.compileJumpIfTrue(b.rhs, true_jumps);
+                c.patchAll(false_jumps.items, c.here());
+                return;
+            }
+            if (b.op == .strict_eq or b.op == .strict_ne) {
+                const inv_lc: Op = if (b.op == .strict_eq) .strict_ne_local_const_jif else .strict_eq_local_const_jif;
+                if (try c.tryEmitLocalConstJif(b.lhs, b.rhs, inv_lc)) |j| {
+                    try true_jumps.append(c.s.gpa, j);
+                    return;
+                }
+                const inv_op: Op = if (b.op == .strict_eq) .strict_ne_jump_if_false else .strict_eq_jump_if_false;
+                try c.expr(b.lhs);
+                try c.expr(b.rhs);
+                try true_jumps.append(c.s.gpa, try c.jumpForward(inv_op));
+                return;
+            }
+        }
+        try c.expr(e);
+        try true_jumps.append(c.s.gpa, try c.jumpForward(.jump_if_true));
     }
 
     fn read(c: *Compiler, ref: ast.Ref) Error!void {

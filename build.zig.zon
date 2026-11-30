@@ -1,6 +1,6 @@
 .{
     .name = .zqjs,
-    .version = "0.2.0",
+    .version = "0.2.1",
     .minimum_zig_version = "0.17.1",
     .paths = .{""},
     .fingerprint = 0x26eb3e2838417d5a,

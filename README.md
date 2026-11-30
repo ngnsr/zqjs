@@ -91,7 +91,7 @@ Prebuilt CLI binaries and C embedding archives (`libzqjs.a` / `zqjs.lib` + `incl
 curl -fsSL https://raw.githubusercontent.com/ngnsr/zqjs/main/install.sh | sh
 
 # Optional: pin a version or custom directory
-curl -fsSL https://raw.githubusercontent.com/ngnsr/zqjs/main/install.sh | ZQJS_VERSION=v0.2.0 ZQJS_INSTALL=/usr/local/bin sh
+curl -fsSL https://raw.githubusercontent.com/ngnsr/zqjs/main/install.sh | ZQJS_VERSION=v0.2.1 ZQJS_INSTALL=/usr/local/bin sh
 ```
 
 ## Build from Source

@@ -25,6 +25,7 @@ pub const verify = @import("bytecode/verify.zig");
 pub const disassemble = @import("bytecode/disasm.zig").disassemble;
 pub const Heap = @import("runtime/heap.zig").Heap;
 pub const heap = @import("runtime/heap.zig");
+pub const alloc_profile = @import("runtime/alloc_profile.zig");
 pub const runtime = @import("runtime/runtime.zig");
 pub const builtins = @import("runtime/builtins.zig");
 pub const object = @import("runtime/object.zig");
@@ -64,6 +65,7 @@ test {
     _ = @import("frontend/resolver.zig");
     _ = @import("runtime/heap.zig");
     _ = @import("runtime/op_profile.zig");
+    _ = @import("runtime/alloc_profile.zig");
     _ = @import("runtime/ops.zig");
     _ = @import("runtime/inspect.zig");
     _ = @import("runtime/date.zig");

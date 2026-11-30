@@ -151,8 +151,11 @@ pub fn performPromiseThen(rt: *Runtime, p_obj: *Object, on_fulfilled: Value, on_
 pub fn performPromiseThenCap(rt: *Runtime, p_obj: *Object, on_fulfilled: Value, on_rejected: Value, child: ?*Object) Error!void {
     const pr = &p_obj.kind.promise;
     if (pr.state == .pending) {
-        pr.reactions.ensureUnusedCapacity(rt.heap.allocator(), 1) catch |e| return rt.heap.failed(e);
-        pr.reactions.appendAssumeCapacity(.{ .child = child, .on_fulfilled = on_fulfilled, .on_rejected = on_rejected });
+        pr.appendReaction(rt.heap.allocator(), .{ .js = .{
+            .child = child,
+            .on_fulfilled = on_fulfilled,
+            .on_rejected = on_rejected,
+        } }) catch |e| return rt.heap.failed(e);
         if (child) |ch| rt.heap.barrierObj(&p_obj.obj, &ch.obj);
         rt.heap.barrier(&p_obj.obj, null, on_fulfilled);
         rt.heap.barrier(&p_obj.obj, null, on_rejected);
@@ -286,7 +289,29 @@ pub fn promiseConstruct(rt: *Runtime, args: []const Value) Error!Value {
     return p_val;
 }
 
+fn isDefaultPromiseCtor(rt: *Runtime, p_obj: *Object) Error!bool {
+    const r = try builtins.realm(rt);
+    if (p_obj.proto != r.promise_prototype) return false;
+    const ctor_pk = heap_mod.PropKey.fromAtom(try rt.heap.internAscii("constructor"));
+    if (!(p_obj.props == .shaped and p_obj.props.shaped.shape == null)) {
+        if (p_obj.props.get(ctor_pk) != null) return false;
+    }
+    const proto_ctor = r.promise_prototype.props.get(ctor_pk) orelse return false;
+    return !proto_ctor.is_accessor and proto_ctor.value.isNative() and proto_ctor.value.asNative() == &builtins.promise_global;
+}
+
 pub fn resolveToPromise(rt: *Runtime, x: Value) Error!Value {
+    if (x.isObject() and x.asObject().kind == .promise) {
+        if (try isDefaultPromiseCtor(rt, x.asObject())) return x;
+    } else if (x.isNumber() or x.isBool() or x.isUndefined() or x.isNull()) {
+        // Non-GC primitive: cannot be a promise or thenable; construct a fulfilled promise directly.
+        const r = try builtins.realm(rt);
+        const p = try rt.heap.newPromise(r.promise_prototype);
+        p.kind.promise.already_resolved = true;
+        p.kind.promise.state = .fulfilled;
+        p.kind.promise.result = x;
+        return Value.fromObject(p);
+    }
     const r = try builtins.realm(rt);
     var root_buf = [_]Value{ x, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
@@ -362,6 +387,9 @@ fn promiseResolveWithCtor(rt: *Runtime, ctor: Value, x: Value) Error!Value {
     if (!ctor.isObjectLike()) {
         return rt.throw(.TypeError, &.{.{ .ascii = "Promise.resolve called on non-object" }});
     }
+    if (ctor.isNative() and ctor.asNative() == &builtins.promise_global) {
+        return resolveToPromise(rt, x);
+    }
     var root_buf = [_]Value{ ctor, x, .undefined, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
@@ -384,6 +412,17 @@ fn promiseResolveStatic(rt: *Runtime, this: Value, args: []const Value) Error!Va
 
 fn promiseRejectStatic(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const reason = common.arg(args, 0);
+    if (this.isNative() and this.asNative() == &builtins.promise_global) {
+        const r = try builtins.realm(rt);
+        var root_buf = [_]Value{ reason, .undefined };
+        var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
+        try roots.register(rt);
+        defer roots.unregister(rt);
+        const p = try rt.heap.newPromise(r.promise_prototype);
+        root_buf[1] = Value.fromObject(p);
+        try settlePromiseFromJob(rt, p, true, root_buf[0]);
+        return root_buf[1];
+    }
     var root_buf = [_]Value{ this, reason, .undefined, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
@@ -441,6 +480,13 @@ fn promiseTryStatic(rt: *Runtime, this: Value, args: []const Value) Error!Value 
     };
     root_buf[5] = outcome;
     if (threw) {
+        if (this.isNative() and this.asNative() == &builtins.promise_global) {
+            const r = try builtins.realm(rt);
+            const p = try rt.heap.newPromise(r.promise_prototype);
+            root_buf[2] = Value.fromObject(p);
+            try settlePromiseFromJob(rt, p, true, root_buf[5]);
+            return root_buf[2];
+        }
         const cap = try newPromiseCapabilityRecord(rt, this);
         root_buf[2] = cap.promise;
         root_buf[3] = cap.resolve;
@@ -478,14 +524,47 @@ fn capabilityExecutor(rt: *Runtime, cap_arr: *Object, args: []const Value) Error
     return .undefined;
 }
 
-fn rejectCapabilityCaught(rt: *Runtime, rej_cap: Value, p_out: Value) Error!Value {
+fn rejectCombinatorCaught(rt: *Runtime, is_builtin_promise: bool, rej_cap: Value, p_out: Value) Error!Value {
     const err_val = try rt.catchValue();
     var root_buf = [_]Value{ p_out, rej_cap, err_val };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
-    _ = try rt.callCallable(rej_cap, .undefined, &.{err_val});
+    if (is_builtin_promise) {
+        try settlePromiseFromJob(rt, p_out.asObject(), true, err_val);
+    } else {
+        _ = try rt.callCallable(rej_cap, .undefined, &.{err_val});
+    }
     return p_out;
+}
+
+fn ensureBuiltinCombinatorCaps(rt: *Runtime, root_buf: *[13]Value) Error!void {
+    if (!root_buf[3].isUndefined()) return;
+    const p_obj = root_buf[2].asObject();
+    root_buf[3] = Value.fromClosure(try rt.heap.newPromiseCapability(p_obj, false));
+    root_buf[4] = Value.fromClosure(try rt.heap.newPromiseCapability(p_obj, true));
+    if (root_buf[8].isObject()) {
+        const state_arr = root_buf[8].asObject();
+        rt.heap.storeElement(state_arr, 3, root_buf[3]);
+        rt.heap.storeElement(state_arr, 4, root_buf[4]);
+    }
+}
+
+fn isDefaultPromiseForFastThen(rt: *Runtime, p_obj: *Object) Error!bool {
+    const r = try builtins.realm(rt);
+    if (p_obj.proto != r.promise_prototype) return false;
+    const then_pk = heap_mod.PropKey.fromAtom(try rt.heap.internAscii("then"));
+    const ctor_pk = heap_mod.PropKey.fromAtom(try rt.heap.internAscii("constructor"));
+    if (!(p_obj.props == .shaped and p_obj.props.shaped.shape == null)) {
+        if (p_obj.props.get(then_pk) != null) return false;
+        if (p_obj.props.get(ctor_pk) != null) return false;
+    }
+    const proto_then = r.promise_prototype.props.get(then_pk) orelse return false;
+    if (proto_then.is_accessor or !proto_then.value.isNative() or proto_then.value.asNative() != &promise_then) return false;
+    const proto_ctor = r.promise_prototype.props.get(ctor_pk) orelse return false;
+    if (proto_ctor.is_accessor or !proto_ctor.value.isNative() or proto_ctor.value.asNative() != &builtins.promise_global) return false;
+    const sp = r.promise_namespace.props.get(heap_mod.PropKey.fromSymbol(r.sym_species)) orelse return false;
+    return sp.is_accessor and sp.value.isNative() and sp.value.asNative() == &common.species_getter;
 }
 
 fn promiseCombinator(rt: *Runtime, comptime kind: CombinatorKind, ctor: Value, iterable: Value) Error!Value {
@@ -517,8 +596,10 @@ fn promiseCombinator(rt: *Runtime, comptime kind: CombinatorKind, ctor: Value, i
     if (is_builtin_promise) {
         const p_obj = try rt.heap.newPromise(r.promise_prototype);
         root_buf[2] = Value.fromObject(p_obj);
-        root_buf[3] = Value.fromClosure(try rt.heap.newPromiseCapability(p_obj, false));
-        root_buf[4] = Value.fromClosure(try rt.heap.newPromiseCapability(p_obj, true));
+        if (kind != .all) {
+            root_buf[3] = Value.fromClosure(try rt.heap.newPromiseCapability(p_obj, false));
+            root_buf[4] = Value.fromClosure(try rt.heap.newPromiseCapability(p_obj, true));
+        }
     } else {
         const cap_arr = try rt.heap.newArray(null);
         root_buf[9] = Value.fromObject(cap_arr);
@@ -538,24 +619,26 @@ fn promiseCombinator(rt: *Runtime, comptime kind: CombinatorKind, ctor: Value, i
     }
 
     const p_out = root_buf[2];
-    const res_cap = root_buf[3];
-    const rej_cap = root_buf[4];
 
     const promise_resolve = object.get(rt, ctor, try object.named(rt, "resolve")) catch |e| {
         if (e != error.Thrown) return e;
-        return rejectCapabilityCaught(rt, rej_cap, p_out);
+        return rejectCombinatorCaught(rt, is_builtin_promise, root_buf[4], p_out);
     };
     root_buf[5] = promise_resolve;
     if (!promise_resolve.isFunction()) {
         const err_val = try function_error.makeEngineError(rt, .TypeError, try rt.heap.ascii("Promise resolve is not a function"));
         root_buf[9] = err_val;
-        _ = try rt.callCallable(rej_cap, .undefined, &.{err_val});
+        if (is_builtin_promise) {
+            try settlePromiseFromJob(rt, p_out.asObject(), true, err_val);
+        } else {
+            _ = try rt.callCallable(root_buf[4], .undefined, &.{err_val});
+        }
         return p_out;
     }
 
     const iter = iterator.getIterator(rt, iterable) catch |e| {
         if (e != error.Thrown) return e;
-        return rejectCapabilityCaught(rt, rej_cap, p_out);
+        return rejectCombinatorCaught(rt, is_builtin_promise, root_buf[4], p_out);
     };
     root_buf[6] = Value.fromObject(iter);
 
@@ -568,8 +651,8 @@ fn promiseCombinator(rt: *Runtime, comptime kind: CombinatorKind, ctor: Value, i
             p_out,
             Value.fromObject(results_arr),
             Value.fromNumber(0),
-            res_cap,
-            rej_cap,
+            root_buf[3],
+            root_buf[4],
             Value.fromBool(false),
         });
     }
@@ -578,7 +661,7 @@ fn promiseCombinator(rt: *Runtime, comptime kind: CombinatorKind, ctor: Value, i
     while (true) {
         const maybe_elem = iterator.iteratorNextVal(rt, iter) catch |e| {
             if (e != error.Thrown) return e;
-            return rejectCapabilityCaught(rt, rej_cap, p_out);
+            return rejectCombinatorCaught(rt, is_builtin_promise, root_buf[4], p_out);
         };
         const elem = maybe_elem orelse break;
         root_buf[9] = elem;
@@ -589,9 +672,45 @@ fn promiseCombinator(rt: *Runtime, comptime kind: CombinatorKind, ctor: Value, i
             rt.callCallable(promise_resolve, ctor, &.{elem})) catch |e| {
             if (e != error.Thrown) return e;
             try iterator.iteratorClose(rt, iter, true);
-            return rejectCapabilityCaught(rt, rej_cap, p_out);
+            return rejectCombinatorCaught(rt, is_builtin_promise, root_buf[4], p_out);
         };
         root_buf[9] = next_p;
+
+        if (kind == .all and is_builtin_promise and next_p.isObject() and next_p.asObject().kind == .promise and count <= std.math.maxInt(u32) and try isDefaultPromiseForFastThen(rt, next_p.asObject())) {
+            try rt.heap.appendElements(root_buf[7].asObject(), &.{.undefined});
+            const next_obj = next_p.asObject();
+            const next_pr = &next_obj.kind.promise;
+            const state_arr = root_buf[8].asObject();
+            if (next_pr.state == .pending) {
+                next_pr.appendReaction(rt.heap.allocator(), .{ .combinator_all = .{
+                    .state = state_arr,
+                    .index = @intCast(count),
+                } }) catch |e| return rt.heap.failed(e);
+                rt.heap.barrierObj(&next_obj.obj, &state_arr.obj);
+            } else if (next_pr.state == .rejected) {
+                try rt.microtasks.ensureUnusedCapacity(rt.gpa, 1);
+                rt.microtasks.appendAssumeCapacity(.{
+                    .kind = .adopt,
+                    .child = p_out.asObject(),
+                    .arg = next_pr.result,
+                    .adopt_rejected = true,
+                });
+            } else {
+                try rt.microtasks.ensureUnusedCapacity(rt.gpa, 1);
+                rt.microtasks.appendAssumeCapacity(.{
+                    .kind = .combinator_all_fulfill,
+                    .child = state_arr,
+                    .arg = next_pr.result,
+                    .all_index = @intCast(count),
+                });
+            }
+            count += 1;
+            continue;
+        }
+
+        if (kind == .all and is_builtin_promise) {
+            try ensureBuiltinCombinatorCaps(rt, &root_buf);
+        }
 
         if (kind != .race) {
             try rt.heap.appendElements(root_buf[7].asObject(), &.{.undefined});
@@ -603,12 +722,12 @@ fn promiseCombinator(rt: *Runtime, comptime kind: CombinatorKind, ctor: Value, i
         const cb_f: Value = switch (kind) {
             .all => Value.fromClosure(try rt.heap.newNativeClosureWithLength(&allFulfillCb, root_buf[10].asObject(), 1)),
             .all_settled => Value.fromClosure(try rt.heap.newNativeClosureWithLength(&allSettledFulfillCb, root_buf[10].asObject(), 1)),
-            .race, .any => res_cap,
+            .race, .any => root_buf[3],
         };
         root_buf[11] = cb_f;
 
         const cb_r: Value = switch (kind) {
-            .all, .race => rej_cap,
+            .all, .race => root_buf[4],
             .all_settled => Value.fromClosure(try rt.heap.newNativeClosureWithLength(&allSettledRejectCb, root_buf[10].asObject(), 1)),
             .any => Value.fromClosure(try rt.heap.newNativeClosureWithLength(&anyRejectCb, root_buf[10].asObject(), 1)),
         };
@@ -617,12 +736,12 @@ fn promiseCombinator(rt: *Runtime, comptime kind: CombinatorKind, ctor: Value, i
         const then_fn = object.get(rt, next_p, try object.named(rt, "then")) catch |e| {
             if (e != error.Thrown) return e;
             try iterator.iteratorClose(rt, iter, true);
-            return rejectCapabilityCaught(rt, rej_cap, p_out);
+            return rejectCombinatorCaught(rt, is_builtin_promise, root_buf[4], p_out);
         };
         _ = rt.callCallable(then_fn, next_p, &.{ cb_f, cb_r }) catch |e| {
             if (e != error.Thrown) return e;
             try iterator.iteratorClose(rt, iter, true);
-            return rejectCapabilityCaught(rt, rej_cap, p_out);
+            return rejectCombinatorCaught(rt, is_builtin_promise, root_buf[4], p_out);
         };
         count += 1;
     }
@@ -630,19 +749,27 @@ fn promiseCombinator(rt: *Runtime, comptime kind: CombinatorKind, ctor: Value, i
     if (count == 0) {
         switch (kind) {
             .all, .all_settled => {
-                _ = rt.callCallable(res_cap, .undefined, &.{root_buf[7]}) catch |e| {
-                    if (e != error.Thrown) return e;
-                    return rejectCapabilityCaught(rt, rej_cap, p_out);
-                };
+                if (is_builtin_promise) {
+                    try resolvePromiseValue(rt, p_out.asObject(), root_buf[7]);
+                } else {
+                    _ = rt.callCallable(root_buf[3], .undefined, &.{root_buf[7]}) catch |e| {
+                        if (e != error.Thrown) return e;
+                        return rejectCombinatorCaught(rt, is_builtin_promise, root_buf[4], p_out);
+                    };
+                }
             },
             .race => {},
             .any => {
                 const agg = try makeAggregateError(rt, root_buf[7]);
                 root_buf[9] = agg;
-                _ = rt.callCallable(rej_cap, .undefined, &.{agg}) catch |e| {
-                    if (e != error.Thrown) return e;
-                    return rejectCapabilityCaught(rt, rej_cap, p_out);
-                };
+                if (is_builtin_promise) {
+                    try settlePromiseFromJob(rt, p_out.asObject(), true, agg);
+                } else {
+                    _ = rt.callCallable(root_buf[4], .undefined, &.{agg}) catch |e| {
+                        if (e != error.Thrown) return e;
+                        return rejectCombinatorCaught(rt, is_builtin_promise, root_buf[4], p_out);
+                    };
+                }
             },
         }
     } else if (kind != .race) {
@@ -655,18 +782,28 @@ fn promiseCombinator(rt: *Runtime, comptime kind: CombinatorKind, ctor: Value, i
             rt.heap.storeElement(state_arr, 5, Value.fromBool(true));
             switch (kind) {
                 .all, .all_settled => {
-                    _ = rt.callCallable(res_cap, .undefined, &.{root_buf[7]}) catch |e| {
-                        if (e != error.Thrown) return e;
-                        return rejectCapabilityCaught(rt, rej_cap, p_out);
-                    };
+                    if (is_builtin_promise) {
+                        if (!p_out.asObject().kind.promise.already_resolved) {
+                            try resolvePromiseValue(rt, p_out.asObject(), root_buf[7]);
+                        }
+                    } else {
+                        _ = rt.callCallable(root_buf[3], .undefined, &.{root_buf[7]}) catch |e| {
+                            if (e != error.Thrown) return e;
+                            return rejectCombinatorCaught(rt, is_builtin_promise, root_buf[4], p_out);
+                        };
+                    }
                 },
                 .any => {
                     const agg = try makeAggregateError(rt, root_buf[7]);
                     root_buf[9] = agg;
-                    _ = rt.callCallable(rej_cap, .undefined, &.{agg}) catch |e| {
-                        if (e != error.Thrown) return e;
-                        return rejectCapabilityCaught(rt, rej_cap, p_out);
-                    };
+                    if (is_builtin_promise) {
+                        try settlePromiseFromJob(rt, p_out.asObject(), true, agg);
+                    } else {
+                        _ = rt.callCallable(root_buf[4], .undefined, &.{agg}) catch |e| {
+                            if (e != error.Thrown) return e;
+                            return rejectCombinatorCaught(rt, is_builtin_promise, root_buf[4], p_out);
+                        };
+                    }
                 },
                 .race => unreachable,
             }
@@ -674,6 +811,23 @@ fn promiseCombinator(rt: *Runtime, comptime kind: CombinatorKind, ctor: Value, i
     }
 
     return p_out;
+}
+
+pub fn combinatorAllFulfillDirect(rt: *Runtime, state_arr: *Object, idx: usize, val: Value) Error!void {
+    if (state_arr.kind.array.items[5].asBool()) return;
+    const results_arr = state_arr.kind.array.items[1].asObject();
+    rt.heap.storeElement(results_arr, idx, val);
+
+    const rem: isize = @intFromFloat(state_arr.kind.array.items[2].asNumber());
+    const next_rem = rem - 1;
+    rt.heap.storeElement(state_arr, 2, Value.fromNumber(@floatFromInt(next_rem)));
+    if (next_rem == 0) {
+        rt.heap.storeElement(state_arr, 5, Value.fromBool(true));
+        const p_out = state_arr.kind.array.items[0].asObject();
+        if (!p_out.kind.promise.already_resolved) {
+            try resolvePromiseValue(rt, p_out, Value.fromObject(results_arr));
+        }
+    }
 }
 
 fn allFulfillCb(rt: *Runtime, elem_env: *Object, args: []const Value) Error!Value {
@@ -917,8 +1071,11 @@ fn thenableRejectCb(rt: *Runtime, env: *Object, args: []const Value) Error!Value
 pub fn adoptPromiseNow(rt: *Runtime, p_obj: *Object, other: *Object) Error!void {
     const other_pr = &other.kind.promise;
     if (other_pr.state == .pending) {
-        try other_pr.reactions.ensureUnusedCapacity(rt.heap.allocator(), 1);
-        other_pr.reactions.appendAssumeCapacity(.{ .child = p_obj, .on_fulfilled = .undefined, .on_rejected = .undefined });
+        other_pr.appendReaction(rt.heap.allocator(), .{ .js = .{
+            .child = p_obj,
+            .on_fulfilled = .undefined,
+            .on_rejected = .undefined,
+        } }) catch |e| return rt.heap.failed(e);
         rt.heap.barrier(&other.obj, null, Value.fromObject(p_obj));
     } else {
         try rt.microtasks.ensureUnusedCapacity(rt.gpa, 1);
@@ -932,39 +1089,114 @@ pub fn adoptPromiseNow(rt: *Runtime, p_obj: *Object, other: *Object) Error!void 
     }
 }
 
-/// Atomic Promise settlement: reserves microtask queue capacity before mutating
-/// Promise state or moving reactions.
-pub fn settlePromiseFromJob(rt: *Runtime, p_obj: *Object, is_rejected: bool, val: Value) Error!void {
-    const pr = &p_obj.kind.promise;
-    if (pr.state != .pending) return;
-    try rt.microtasks.ensureUnusedCapacity(rt.gpa, pr.reactions.items.len);
-
-    pr.already_resolved = true;
-    pr.state = if (is_rejected) .rejected else .fulfilled;
-    rt.heap.barrier(&p_obj.obj, pr.result, val);
-    pr.result = val;
-
-    for (pr.reactions.items) |rx| {
-        if (rx.coroutine) |co| {
+fn enqueueReactionMicrotask(rt: *Runtime, rx: heap_mod.PromiseReaction, is_rejected: bool, val: Value) void {
+    switch (rx) {
+        .await_co => |co| {
             rt.microtasks.appendAssumeCapacity(.{
                 .kind = .await_resume,
                 .coroutine = co,
                 .arg = val,
                 .adopt_rejected = is_rejected,
             });
-            continue;
-        }
-        const cb = if (is_rejected) rx.on_rejected else rx.on_fulfilled;
-        const is_adopt = !cb.isFunction();
-        rt.microtasks.appendAssumeCapacity(.{
-            .kind = if (is_adopt) .adopt else .reaction,
-            .child = rx.child,
-            .cb = cb,
-            .arg = val,
-            .adopt_rejected = is_rejected,
-        });
+        },
+        .combinator_all => |a| {
+            if (is_rejected) {
+                rt.microtasks.appendAssumeCapacity(.{
+                    .kind = .adopt,
+                    .child = a.state.kind.array.items[0].asObject(),
+                    .arg = val,
+                    .adopt_rejected = true,
+                });
+            } else {
+                rt.microtasks.appendAssumeCapacity(.{
+                    .kind = .combinator_all_fulfill,
+                    .child = a.state,
+                    .arg = val,
+                    .all_index = a.index,
+                });
+            }
+        },
+        .js => |j| {
+            const cb = if (is_rejected) j.on_rejected else j.on_fulfilled;
+            const is_adopt = !cb.isFunction();
+            rt.microtasks.appendAssumeCapacity(.{
+                .kind = if (is_adopt) .adopt else .reaction,
+                .child = j.child,
+                .cb = cb,
+                .arg = val,
+                .adopt_rejected = is_rejected,
+            });
+        },
     }
-    pr.reactions.clearRetainingCapacity();
+}
+
+/// Atomic Promise settlement: reserves microtask queue capacity before mutating
+/// Promise state or moving reactions.
+pub fn settlePromiseFromJob(rt: *Runtime, p_obj: *Object, is_rejected: bool, val: Value) Error!void {
+    const pr = &p_obj.kind.promise;
+    if (pr.state != .pending) return;
+    const n_rx = pr.reactionCount();
+    if (n_rx > 0) try rt.microtasks.ensureUnusedCapacity(rt.gpa, n_rx);
+
+    pr.already_resolved = true;
+    pr.state = if (is_rejected) .rejected else .fulfilled;
+    rt.heap.barrier(&p_obj.obj, pr.result, val);
+    pr.result = val;
+
+    switch (pr.reactions_tag) {
+        .empty => {},
+        .single_await => {
+            rt.microtasks.appendAssumeCapacity(.{
+                .kind = .await_resume,
+                .coroutine = pr.reactions_data.single_await,
+                .arg = val,
+                .adopt_rejected = is_rejected,
+            });
+            pr.reactions_tag = .empty;
+            pr.reactions_data = .{ .none = {} };
+        },
+        .single_all => {
+            const state_arr = pr.reactions_data.single_all;
+            const idx = pr.single_all_index;
+            if (is_rejected) {
+                rt.microtasks.appendAssumeCapacity(.{
+                    .kind = .adopt,
+                    .child = state_arr.kind.array.items[0].asObject(),
+                    .arg = val,
+                    .adopt_rejected = true,
+                });
+            } else {
+                rt.microtasks.appendAssumeCapacity(.{
+                    .kind = .combinator_all_fulfill,
+                    .child = state_arr,
+                    .arg = val,
+                    .all_index = idx,
+                });
+            }
+            pr.reactions_tag = .empty;
+            pr.reactions_data = .{ .none = {} };
+        },
+        .single_js => {
+            const j = pr.reactions_data.single_js;
+            const cb = if (is_rejected) j.on_rejected else j.on_fulfilled;
+            const is_adopt = !cb.isFunction();
+            rt.microtasks.appendAssumeCapacity(.{
+                .kind = if (is_adopt) .adopt else .reaction,
+                .child = j.child,
+                .cb = cb,
+                .arg = val,
+                .adopt_rejected = is_rejected,
+            });
+            pr.reactions_tag = .empty;
+            pr.reactions_data = .{ .none = {} };
+        },
+        .many => {
+            for (pr.reactions_data.many.items) |rx| {
+                enqueueReactionMicrotask(rt, rx, is_rejected, val);
+            }
+            pr.deinitReactions(rt.heap.allocator());
+        },
+    }
 }
 
 // ---------------------------------------------------------------- Iterators (M14.4, M36 D66)

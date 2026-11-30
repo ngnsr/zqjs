@@ -172,13 +172,7 @@ fn suspendAwaitPromise(rt: *Runtime, co: *Coroutine, awaited_p: *heap.Object) Er
 
     const pr = &awaited_p.kind.promise;
     if (pr.state == .pending) {
-        pr.reactions.ensureUnusedCapacity(rt.heap.allocator(), 1) catch |e| return rt.heap.failed(e);
-        pr.reactions.appendAssumeCapacity(.{
-            .child = null,
-            .on_fulfilled = .undefined,
-            .on_rejected = .undefined,
-            .coroutine = co,
-        });
+        pr.appendReaction(rt.heap.allocator(), .{ .await_co = co }) catch |e| return rt.heap.failed(e);
         if (awaited_p.obj.old and !co.obj.old) rt.heap.remember(&awaited_p.obj);
     } else {
         try rt.microtasks.ensureUnusedCapacity(rt.gpa, 1);

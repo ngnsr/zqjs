@@ -109,41 +109,79 @@ fn proxyRevocable(rt: *Runtime, _: Value, args: []const Value) Error!Value {
     return Value.fromObject(out);
 }
 
+pub const TrapName = enum {
+    get,
+    set,
+    has,
+    deleteProperty,
+    getPrototypeOf,
+    setPrototypeOf,
+    isExtensible,
+    preventExtensions,
+    getOwnPropertyDescriptor,
+    defineProperty,
+    ownKeys,
+    apply,
+    construct,
+};
+
+fn trapKey(rt: *Runtime, comptime trap: TrapName) Error!object.Key {
+    _ = try builtins.realm(rt);
+    const slot = &rt.realm.?.proxy_trap_names[@backingInt(trap)];
+    if (slot.*) |a| return object.namedAtom(a);
+    const a = try rt.heap.internAscii(@tagName(trap));
+    slot.* = a;
+    return object.namedAtom(a);
+}
+
 const ProxyTrap = struct {
     target: Value,
     handler: Value,
     trap: ?Value,
 };
 
-fn getProxyTrap(rt: *Runtime, px_obj: *Object, trap_name: []const u8) Error!ProxyTrap {
+/// Fetches `handler[trap]` while rooting `target` and `handler` in the caller's already-registered `ValueRoots` slots.
+fn getProxyTrap(rt: *Runtime, px_obj: *Object, comptime trap: TrapName, target_root: *Value, handler_root: *Value) Error!ProxyTrap {
     try rt.checkNativeStack();
+    const trap_name = @tagName(trap);
     const px = px_obj.kind.proxy;
     const target = px.target orelse return rt.throw(.TypeError, &.{ .{ .ascii = "Cannot perform '" }, .{ .ascii = trap_name }, .{ .ascii = "' on a proxy that has been revoked" } });
     const handler = px.handler orelse return rt.throw(.TypeError, &.{ .{ .ascii = "Cannot perform '" }, .{ .ascii = trap_name }, .{ .ascii = "' on a proxy that has been revoked" } });
-    var root_buf = [_]Value{ target, handler };
-    var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
-    try roots.register(rt);
-    defer roots.unregister(rt);
+    target_root.* = target;
+    handler_root.* = handler;
 
-    const trap = try object.getMethod(rt, handler, try object.named(rt, trap_name));
-    return .{ .target = target, .handler = handler, .trap = trap };
+    const trap_fn = try object.getMethod(rt, handler, try trapKey(rt, trap));
+    return .{ .target = target, .handler = handler, .trap = trap_fn };
 }
 
 pub fn proxyGet(rt: *Runtime, px_obj: *Object, k: object.Key, receiver: Value) Error!Value {
-    var root_buf = [_]Value{ Value.fromObject(px_obj), receiver, common.keyToRootValue(k), .undefined, .undefined, .undefined };
+    var root_buf = [_]Value{ Value.fromObject(px_obj), receiver, common.keyToRootValue(k), .undefined, .undefined, .undefined, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    const t = try getProxyTrap(rt, px_obj, "get");
+    const t = try getProxyTrap(rt, px_obj, .get, &root_buf[3], &root_buf[4]);
     if (t.trap == null) return object.getWithReceiver(rt, t.target, receiver, k);
+    root_buf[5] = t.trap.?;
     const prop_val = try common.keyToValue(rt, k);
-    root_buf[3] = t.target;
-    root_buf[4] = t.handler;
-    root_buf[5] = prop_val;
+    root_buf[6] = prop_val;
 
     const trap_res = try rt.callCallable(t.trap.?, t.handler, &.{ t.target, prop_val, receiver });
     root_buf[4] = trap_res;
+
+    if (t.target.isObject() and k == .atom) {
+        const to = t.target.asObject();
+        if (to.kind == .ordinary and to.builtin == null and to.props == .shaped) {
+            if (to.props.shaped.shape) |leaf| {
+                if (leaf.find(heap_mod.PropKey.fromAtom(k.atom))) |s| {
+                    if (!s.attrs.configurable and !s.attrs.writable and !common.sameValue(trap_res, to.props.getShapedSlot(s.slot))) {
+                        return rt.throw(.TypeError, &.{.{ .ascii = "'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value" }});
+                    }
+                }
+            }
+            return trap_res;
+        }
+    }
 
     if (try obj_builtins.getOwnPropertyRaw(rt, t.target, k)) |td| {
         if (!td.configurable) {
@@ -159,20 +197,33 @@ pub fn proxyGet(rt: *Runtime, px_obj: *Object, k: object.Key, receiver: Value) E
 }
 
 pub fn proxySet(rt: *Runtime, px_obj: *Object, k: object.Key, v: Value, receiver: Value) Error!bool {
-    var root_buf = [_]Value{ Value.fromObject(px_obj), v, receiver, common.keyToRootValue(k), .undefined, .undefined, .undefined };
+    var root_buf = [_]Value{ Value.fromObject(px_obj), v, receiver, common.keyToRootValue(k), .undefined, .undefined, .undefined, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    const t = try getProxyTrap(rt, px_obj, "set");
+    const t = try getProxyTrap(rt, px_obj, .set, &root_buf[4], &root_buf[5]);
     if (t.trap == null) return object.setWithReceiver(rt, t.target, k, v, receiver, false);
+    root_buf[6] = t.trap.?;
     const prop_val = try common.keyToValue(rt, k);
-    root_buf[4] = t.target;
-    root_buf[5] = t.handler;
-    root_buf[6] = prop_val;
+    root_buf[7] = prop_val;
 
     const trap_res = ops.toBoolean(try rt.callCallable(t.trap.?, t.handler, &.{ t.target, prop_val, v, receiver }));
     if (!trap_res) return false;
+
+    if (t.target.isObject() and k == .atom) {
+        const to = t.target.asObject();
+        if (to.kind == .ordinary and to.builtin == null and to.props == .shaped) {
+            if (to.props.shaped.shape) |leaf| {
+                if (leaf.find(heap_mod.PropKey.fromAtom(k.atom))) |s| {
+                    if (!s.attrs.configurable and !s.attrs.writable and !common.sameValue(v, to.props.getShapedSlot(s.slot))) {
+                        return rt.throw(.TypeError, &.{.{ .ascii = "'set' on proxy: trap returned truish for property which exists in the proxy target as a non-configurable and non-writable data property with a different value" }});
+                    }
+                }
+            }
+            return true;
+        }
+    }
 
     if (try obj_builtins.getOwnPropertyRaw(rt, t.target, k)) |td| {
         if (!td.configurable) {
@@ -188,17 +239,16 @@ pub fn proxySet(rt: *Runtime, px_obj: *Object, k: object.Key, v: Value, receiver
 }
 
 pub fn proxyHas(rt: *Runtime, px_obj: *Object, k: object.Key) Error!bool {
-    var root_buf = [_]Value{ Value.fromObject(px_obj), common.keyToRootValue(k), .undefined, .undefined, .undefined };
+    var root_buf = [_]Value{ Value.fromObject(px_obj), common.keyToRootValue(k), .undefined, .undefined, .undefined, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    const t = try getProxyTrap(rt, px_obj, "has");
+    const t = try getProxyTrap(rt, px_obj, .has, &root_buf[2], &root_buf[3]);
     if (t.trap == null) return object.has(rt, k, t.target);
+    root_buf[4] = t.trap.?;
     const prop_val = try common.keyToValue(rt, k);
-    root_buf[2] = t.target;
-    root_buf[3] = t.handler;
-    root_buf[4] = prop_val;
+    root_buf[5] = prop_val;
 
     const trap_res = ops.toBoolean(try rt.callCallable(t.trap.?, t.handler, &.{ t.target, prop_val }));
     if (!trap_res) {
@@ -215,17 +265,16 @@ pub fn proxyHas(rt: *Runtime, px_obj: *Object, k: object.Key) Error!bool {
 }
 
 pub fn proxyDeleteProperty(rt: *Runtime, px_obj: *Object, k: object.Key) Error!bool {
-    var root_buf = [_]Value{ Value.fromObject(px_obj), common.keyToRootValue(k), .undefined, .undefined, .undefined };
+    var root_buf = [_]Value{ Value.fromObject(px_obj), common.keyToRootValue(k), .undefined, .undefined, .undefined, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    const t = try getProxyTrap(rt, px_obj, "deleteProperty");
+    const t = try getProxyTrap(rt, px_obj, .deleteProperty, &root_buf[2], &root_buf[3]);
     if (t.trap == null) return object.delete(rt, t.target, k);
+    root_buf[4] = t.trap.?;
     const prop_val = try common.keyToValue(rt, k);
-    root_buf[2] = t.target;
-    root_buf[3] = t.handler;
-    root_buf[4] = prop_val;
+    root_buf[5] = prop_val;
 
     const trap_res = ops.toBoolean(try rt.callCallable(t.trap.?, t.handler, &.{ t.target, prop_val }));
     if (!trap_res) return false;
@@ -247,10 +296,8 @@ pub fn proxyGetPrototypeOf(rt: *Runtime, px_obj: *Object) Error!Value {
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    const t = try getProxyTrap(rt, px_obj, "getPrototypeOf");
+    const t = try getProxyTrap(rt, px_obj, .getPrototypeOf, &root_buf[1], &root_buf[2]);
     if (t.trap == null) return object.getPrototypeOfValue(rt, t.target);
-    root_buf[1] = t.target;
-    root_buf[2] = t.handler;
 
     const handler_proto = try rt.callCallable(t.trap.?, t.handler, &.{t.target});
     root_buf[2] = handler_proto;
@@ -271,10 +318,8 @@ pub fn proxySetPrototypeOf(rt: *Runtime, px_obj: *Object, proto: Value) Error!bo
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    const t = try getProxyTrap(rt, px_obj, "setPrototypeOf");
+    const t = try getProxyTrap(rt, px_obj, .setPrototypeOf, &root_buf[2], &root_buf[3]);
     if (t.trap == null) return obj_builtins.setPrototypeOfValue(rt, t.target, proto);
-    root_buf[2] = t.target;
-    root_buf[3] = t.handler;
 
     const trap_res = ops.toBoolean(try rt.callCallable(t.trap.?, t.handler, &.{ t.target, proto }));
     if (!trap_res) return false;
@@ -292,10 +337,8 @@ pub fn proxyIsExtensible(rt: *Runtime, px_obj: *Object) Error!bool {
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    const t = try getProxyTrap(rt, px_obj, "isExtensible");
+    const t = try getProxyTrap(rt, px_obj, .isExtensible, &root_buf[1], &root_buf[2]);
     if (t.trap == null) return obj_builtins.isExtensibleValue(rt, t.target);
-    root_buf[1] = t.target;
-    root_buf[2] = t.handler;
 
     const trap_res = ops.toBoolean(try rt.callCallable(t.trap.?, t.handler, &.{t.target}));
     const target_ext = try obj_builtins.isExtensibleValue(rt, t.target);
@@ -311,10 +354,8 @@ pub fn proxyPreventExtensions(rt: *Runtime, px_obj: *Object) Error!bool {
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    const t = try getProxyTrap(rt, px_obj, "preventExtensions");
+    const t = try getProxyTrap(rt, px_obj, .preventExtensions, &root_buf[1], &root_buf[2]);
     if (t.trap == null) return obj_builtins.preventExtensionsValue(rt, t.target);
-    root_buf[1] = t.target;
-    root_buf[2] = t.handler;
 
     const trap_res = ops.toBoolean(try rt.callCallable(t.trap.?, t.handler, &.{t.target}));
     if (trap_res and try obj_builtins.isExtensibleValue(rt, t.target)) {
@@ -324,17 +365,16 @@ pub fn proxyPreventExtensions(rt: *Runtime, px_obj: *Object) Error!bool {
 }
 
 pub fn proxyGetOwnPropertyDescriptor(rt: *Runtime, px_obj: *Object, k: object.Key) Error!?heap_mod.Property {
-    var root_buf = [_]Value{ Value.fromObject(px_obj), common.keyToRootValue(k), .undefined, .undefined, .undefined, .undefined };
+    var root_buf = [_]Value{ Value.fromObject(px_obj), common.keyToRootValue(k), .undefined, .undefined, .undefined, .undefined, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    const t = try getProxyTrap(rt, px_obj, "getOwnPropertyDescriptor");
+    const t = try getProxyTrap(rt, px_obj, .getOwnPropertyDescriptor, &root_buf[2], &root_buf[3]);
     if (t.trap == null) return obj_builtins.getOwnPropertyRaw(rt, t.target, k);
+    root_buf[4] = t.trap.?;
     const prop_val = try common.keyToValue(rt, k);
-    root_buf[2] = t.target;
-    root_buf[3] = t.handler;
-    root_buf[4] = prop_val;
+    root_buf[5] = prop_val;
 
     const trap_res = try rt.callCallable(t.trap.?, t.handler, &.{ t.target, prop_val });
     root_buf[3] = trap_res;
@@ -402,18 +442,19 @@ pub fn proxyGetOwnPropertyDescriptor(rt: *Runtime, px_obj: *Object, k: object.Ke
     return result_desc;
 }
 
-pub fn proxyDefineProperty(rt: *Runtime, px_obj: *Object, k: object.Key, parsed: obj_builtins.ParsedDesc, desc_obj: Value) Error!bool {
-    var root_buf = [_]Value{ Value.fromObject(px_obj), desc_obj, parsed.val, parsed.get_val, parsed.set_val, common.keyToRootValue(k), .undefined, .undefined, .undefined };
+pub fn proxyDefineProperty(rt: *Runtime, px_obj: *Object, k: object.Key, parsed: obj_builtins.ParsedDesc, desc_obj_in: ?Value) Error!bool {
+    var root_buf = [_]Value{ Value.fromObject(px_obj), desc_obj_in orelse .undefined, parsed.val, parsed.get_val, parsed.set_val, common.keyToRootValue(k), .undefined, .undefined, .undefined, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    const t = try getProxyTrap(rt, px_obj, "defineProperty");
+    const t = try getProxyTrap(rt, px_obj, .defineProperty, &root_buf[6], &root_buf[7]);
     if (t.trap == null) return obj_builtins.defineOwnPropertyParsed(rt, t.target, k, parsed, false);
+    root_buf[8] = t.trap.?;
     const prop_val = try common.keyToValue(rt, k);
-    root_buf[6] = t.target;
-    root_buf[7] = t.handler;
-    root_buf[8] = prop_val;
+    root_buf[9] = prop_val;
+    const desc_obj = desc_obj_in orelse try obj_builtins.parsedDescToObject(rt, parsed);
+    root_buf[1] = desc_obj;
 
     const trap_res = ops.toBoolean(try rt.callCallable(t.trap.?, t.handler, &.{ t.target, prop_val, desc_obj }));
     if (!trap_res) return false;
@@ -535,10 +576,8 @@ fn proxyOwnKeys(rt: *Runtime, px_obj: *Object) Error![]object.Key {
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    const t = try getProxyTrap(rt, px_obj, "ownKeys");
+    const t = try getProxyTrap(rt, px_obj, .ownKeys, &root_buf[1], &root_buf[2]);
     if (t.trap == null) return ownKeysAllValue(rt, t.target);
-    root_buf[1] = t.target;
-    root_buf[2] = t.handler;
 
     const trap_res = try rt.callCallable(t.trap.?, t.handler, &.{t.target});
     root_buf[2] = trap_res;
@@ -669,19 +708,18 @@ pub fn callProxy(rt: *Runtime, px_obj: *Object, this_arg: Value, args: []const V
     if (!px_obj.kind.proxy.is_callable) {
         return rt.throw(.TypeError, &.{.{ .ascii = "value is not a function" }});
     }
-    var root_buf = [_]Value{ Value.fromObject(px_obj), this_arg, .undefined, .undefined, .undefined };
+    var root_buf = [_]Value{ Value.fromObject(px_obj), this_arg, .undefined, .undefined, .undefined, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    const t = try getProxyTrap(rt, px_obj, "apply");
+    const t = try getProxyTrap(rt, px_obj, .apply, &root_buf[2], &root_buf[3]);
     if (t.trap == null) return rt.callCallable(t.target, this_arg, args);
-    root_buf[2] = t.target;
-    root_buf[3] = t.handler;
+    root_buf[4] = t.trap.?;
 
     const r = try builtins.realm(rt);
     const args_arr = try rt.heap.newArray(r.array_prototype);
-    root_buf[4] = Value.fromObject(args_arr);
+    root_buf[5] = Value.fromObject(args_arr);
     try rt.heap.appendElements(args_arr, args);
     return rt.callCallable(t.trap.?, t.handler, &.{ t.target, this_arg, Value.fromObject(args_arr) });
 }
@@ -691,19 +729,18 @@ pub fn callProxyConstruct(rt: *Runtime, px_obj: *Object, args: []const Value, ne
     if (!px_obj.kind.proxy.is_constructable) {
         return rt.throw(.TypeError, &.{.{ .ascii = "value is not a constructor" }});
     }
-    var root_buf = [_]Value{ Value.fromObject(px_obj), new_target, .undefined, .undefined, .undefined };
+    var root_buf = [_]Value{ Value.fromObject(px_obj), new_target, .undefined, .undefined, .undefined, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    const t = try getProxyTrap(rt, px_obj, "construct");
+    const t = try getProxyTrap(rt, px_obj, .construct, &root_buf[2], &root_buf[3]);
     if (t.trap == null) return constructWithNewTarget(rt, t.target, args, new_target);
-    root_buf[2] = t.target;
-    root_buf[3] = t.handler;
+    root_buf[4] = t.trap.?;
 
     const r = try builtins.realm(rt);
     const args_arr = try rt.heap.newArray(r.array_prototype);
-    root_buf[4] = Value.fromObject(args_arr);
+    root_buf[5] = Value.fromObject(args_arr);
     try rt.heap.appendElements(args_arr, args);
     const res = try rt.callCallable(t.trap.?, t.handler, &.{ t.target, Value.fromObject(args_arr), new_target });
     if (!res.isObjectLike()) {
@@ -797,11 +834,18 @@ fn requireReflectTarget(rt: *Runtime, v: Value, name: []const u8) Error!Value {
 fn reflectGet(rt: *Runtime, _: Value, args: []const Value) Error!Value {
     const target = try requireReflectTarget(rt, common.arg(args, 0), "get");
     const receiver = if (args.len >= 3) args[2] else target;
+    const key_arg = common.arg(args, 1);
+    if (key_arg.isString()) {
+        if (key_arg.asString().atom) |meta| {
+            const k: object.Key = if (meta.index) |i| .{ .index = i } else .{ .atom = @constCast(key_arg.asString()) };
+            return object.getWithReceiver(rt, target, receiver, k);
+        }
+    }
     var root_buf = [_]Value{ target, receiver };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
-    const k = try object.key(rt, common.arg(args, 1));
+    const k = try object.key(rt, key_arg);
     return object.getWithReceiver(rt, target, receiver, k);
 }
 
@@ -809,31 +853,52 @@ fn reflectSet(rt: *Runtime, _: Value, args: []const Value) Error!Value {
     const target = try requireReflectTarget(rt, common.arg(args, 0), "set");
     const val = common.arg(args, 2);
     const receiver = if (args.len >= 4) args[3] else target;
+    const key_arg = common.arg(args, 1);
+    if (key_arg.isString()) {
+        if (key_arg.asString().atom) |meta| {
+            const k: object.Key = if (meta.index) |i| .{ .index = i } else .{ .atom = @constCast(key_arg.asString()) };
+            return Value.fromBool(try object.setWithReceiver(rt, target, k, val, receiver, false));
+        }
+    }
     var root_buf = [_]Value{ target, val, receiver };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
-    const k = try object.key(rt, common.arg(args, 1));
+    const k = try object.key(rt, key_arg);
     return Value.fromBool(try object.setWithReceiver(rt, target, k, val, receiver, false));
 }
 
 fn reflectHas(rt: *Runtime, _: Value, args: []const Value) Error!Value {
     const target = try requireReflectTarget(rt, common.arg(args, 0), "has");
+    const key_arg = common.arg(args, 1);
+    if (key_arg.isString()) {
+        if (key_arg.asString().atom) |meta| {
+            const k: object.Key = if (meta.index) |i| .{ .index = i } else .{ .atom = @constCast(key_arg.asString()) };
+            return Value.fromBool(try object.has(rt, k, target));
+        }
+    }
     var root_buf = [_]Value{target};
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
-    const k = try object.key(rt, common.arg(args, 1));
+    const k = try object.key(rt, key_arg);
     return Value.fromBool(try object.has(rt, k, target));
 }
 
 fn reflectDeleteProperty(rt: *Runtime, _: Value, args: []const Value) Error!Value {
     const target = try requireReflectTarget(rt, common.arg(args, 0), "deleteProperty");
+    const key_arg = common.arg(args, 1);
+    if (key_arg.isString()) {
+        if (key_arg.asString().atom) |meta| {
+            const k: object.Key = if (meta.index) |i| .{ .index = i } else .{ .atom = @constCast(key_arg.asString()) };
+            return Value.fromBool(try object.delete(rt, target, k));
+        }
+    }
     var root_buf = [_]Value{target};
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
-    const k = try object.key(rt, common.arg(args, 1));
+    const k = try object.key(rt, key_arg);
     return Value.fromBool(try object.delete(rt, target, k));
 }
 

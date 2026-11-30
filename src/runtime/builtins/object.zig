@@ -716,7 +716,7 @@ pub fn parsePropertyDescriptor(rt: *Runtime, desc: Value) Error!ParsedDesc {
     return out;
 }
 
-fn parsedDescToObject(rt: *Runtime, d: ParsedDesc) Error!Value {
+pub fn parsedDescToObject(rt: *Runtime, d: ParsedDesc) Error!Value {
     const r = try builtins.realm(rt);
     const out = try rt.heap.newObject(r.object_prototype);
     var root_buf = [_]Value{ Value.fromObject(out), d.val, d.get_val, d.set_val };
@@ -762,8 +762,8 @@ pub fn defineOwnPropertyParsed(rt: *Runtime, target: Value, k: object.Key, d: Pa
     defer roots.unregister(rt);
 
     if (target.isObject() and target.asObject().kind == .proxy) {
-        const desc_obj = try parsedDescToObject(rt, d);
-        const ok = try proxy_reflect.proxyDefineProperty(rt, target.asObject(), k, d, desc_obj);
+        // ES2025 §10.5.6: construct descObj inside proxyDefineProperty only if the trap exists.
+        const ok = try proxy_reflect.proxyDefineProperty(rt, target.asObject(), k, d, null);
         if (!ok and throw_on_reject) {
             return rt.throw(.TypeError, &.{.{ .ascii = "'defineProperty' on proxy: trap returned falsish" }});
         }

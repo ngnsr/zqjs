@@ -307,6 +307,9 @@ pub const Runtime = struct {
     /// on first IC population so `Runtime` stays small on stack-constrained host threads
     /// while `heap`, `steps`, and `max_steps` stay within small immediate offsets of `*Runtime`.
     prop_ic: ?*[2048][4]PropIc = null,
+    /// Cached interned `typeof` result strings, populated lazily by `ops.typeOf` and rooted in `markRoots`.
+    /// Kept after `steps`/`max_steps`/`prop_ic` so hot `Runtime` field offsets and cache lines never shift.
+    typeof_strings: [8]?*heap_mod.String = @splat(null),
 
     pub const default_random_seed: u64 = 0x9e3779b97f4a7c15;
 
@@ -556,8 +559,10 @@ pub const Runtime = struct {
             h.markObj(&r.sym_match_all.obj);
             h.markObj(&r.sym_is_concat_spreadable.obj);
             for (r.regexp_names) |name| if (name) |a| h.markObj(&a.obj);
+            for (r.proxy_trap_names) |name| if (name) |a| h.markObj(&a.obj);
             if (r.prototype_name) |a| h.markObj(&a.obj);
         }
+        for (rt.typeof_strings) |s| if (s) |str| h.markObj(&str.obj);
         var sym_it = rt.global_symbols.iterator();
         while (sym_it.next()) |e| {
             h.markObj(@constCast(&e.key_ptr.*.obj));

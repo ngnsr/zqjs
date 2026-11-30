@@ -291,10 +291,7 @@ pub fn keyToRootValue(k: object.Key) Value {
 pub fn keyToString(rt: *Runtime, k: object.Key) Error!*heap_mod.String {
     return switch (k) {
         .atom => |a| a,
-        .index => |i| blk: {
-            var buf: [10]u8 = undefined;
-            break :blk try rt.heap.ascii(std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable);
-        },
+        .index => |i| object.atomOf(rt, .{ .index = i }),
         .symbol => unreachable,
     };
 }

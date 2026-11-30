@@ -201,6 +201,9 @@ pub const Realm = struct {
     /// RegExp protocol property names, interned on first use (`regexp.key`) and rooted here,
     /// so `replace`/`exec` don't re-hash "lastIndex", "flags", ... on every call.
     regexp_names: [std.enums.values(regexp.Name).len]?*heap_mod.String = @splat(null),
+    /// Proxy trap names, interned on first use (`proxy_reflect.trapKey`) and rooted here,
+    /// so proxy dispatch doesn't re-hash "get", "set", ... on every trap lookup.
+    proxy_trap_names: [std.enums.values(proxy_reflect.TrapName).len]?*heap_mod.String = @splat(null),
     /// Snapshot of `regexp_prototype.dict_version` and fixed dict slots for `exec` / `[Symbol.replace]`
     /// captured at realm init so `regexpSymReplace` can detect an unmodified `RegExp.prototype` in O(1).
     regexp_proto_clean_version: u32 = 0,

@@ -21,8 +21,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 MICRO_DIR = ROOT / "bench" / "suite" / "js"
 MACRO_DIR = ROOT / "bench" / "macro"
+CLASSIC_DIR = ROOT / "bench" / "classic"
+HOLDOUT_DIR = ROOT / "bench" / "holdout"
 DEFAULT_MICRO_OUT = ROOT / "bench" / "suite" / "baseline-qjs.md"
 DEFAULT_MACRO_OUT = ROOT / "bench" / "macro" / "baseline-qjs.md"
+DEFAULT_CLASSIC_OUT = ROOT / "bench" / "classic" / "baseline-qjs.md"
+DEFAULT_HOLDOUT_OUT = ROOT / "bench" / "holdout" / "baseline-qjs.md"
 
 DEFAULT_WARMUPS = 2
 DEFAULT_RUNS = 11
@@ -49,7 +53,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--suite",
-        choices=["micro", "macro", "all"],
+        choices=["micro", "macro", "classic", "holdout", "all"],
         default="micro",
         help="Benchmark suite to run (default: micro).",
     )
@@ -72,7 +76,9 @@ def parse_args(argv=None) -> argparse.Namespace:
         help=(
             "Output markdown report path "
             "(default: bench/suite/baseline-qjs.md for micro/all, "
-            "bench/macro/baseline-qjs.md for macro)."
+            "bench/macro/baseline-qjs.md for macro, "
+            "bench/classic/baseline-qjs.md for classic, "
+            "bench/holdout/baseline-qjs.md for holdout)."
         ),
     )
     parser.add_argument(
@@ -170,12 +176,14 @@ def measure_rss_mac(argv) -> int | None:
 def main(argv=None) -> None:
     args = parse_args(argv)
 
-    if args.out is not None:
-        out_path = args.out
-    elif args.suite == "macro":
-        out_path = DEFAULT_MACRO_OUT
-    else:
-        out_path = DEFAULT_MICRO_OUT
+    default_out_by_suite = {
+        "micro": DEFAULT_MICRO_OUT,
+        "all": DEFAULT_MICRO_OUT,
+        "macro": DEFAULT_MACRO_OUT,
+        "classic": DEFAULT_CLASSIC_OUT,
+        "holdout": DEFAULT_HOLDOUT_OUT,
+    }
+    out_path = args.out if args.out is not None else default_out_by_suite[args.suite]
 
     zqjs_bin_path = ROOT / "zig-out" / "bin" / "zqjs"
     if args.no_build:
@@ -218,14 +226,19 @@ def main(argv=None) -> None:
         scripts.extend((s, False) for s in sorted(MICRO_DIR.glob("*.js")))
     if args.suite in ("macro", "all"):
         scripts.extend((s, True) for s in sorted(MACRO_DIR.glob("*.js")))
+    if args.suite == "classic":
+        scripts.extend((s, False) for s in sorted(CLASSIC_DIR.glob("*.js")))
+    if args.suite == "holdout":
+        scripts.extend((s, False) for s in sorted(HOLDOUT_DIR.glob("*.js")))
     if args.filter:
         scripts = [(s, is_macro) for s, is_macro in scripts if args.filter in s.name]
 
     if not scripts:
         raise RuntimeError(f"No benchmark scripts found for suite={args.suite!r}, filter={args.filter!r}")
 
-    if any(is_macro for _, is_macro in scripts) and not node_path:
-        raise RuntimeError("node not found in PATH (required for macro parity check)")
+    require_node_parity = any(is_macro for _, is_macro in scripts) or args.suite in ("classic", "holdout")
+    if require_node_parity and not node_path:
+        raise RuntimeError(f"node not found in PATH (required for {args.suite} parity check)")
 
     # 1. Correctness parity check
     peers = []
@@ -233,17 +246,31 @@ def main(argv=None) -> None:
         peers.append("qjs")
     if args.jitless:
         peers.append("node --jitless")
-    elif args.suite in ("macro", "all"):
+    elif args.suite in ("macro", "classic", "holdout", "all"):
         peers.append("node")
     print(f"[bench] Checking normalized result parity (zqjs vs {' vs '.join(peers)})...")
     parity_rows = []
+    qjs_ok: set[Path] = set()
     for s, is_macro in scripts:
         rule = BENCH_RULES.get(s.name, "exact_int")
         z_out = parse_result(run_cmd([zqjs_bin, str(s)]).stdout, s.name)
         q_out = "-"
         if qjs_path:
-            q_out = parse_result(run_cmd([qjs_path, str(s)]).stdout, s.name)
-            check_parity(rule, z_out, q_out, s.name, peer_label="qjs")
+            qr = subprocess.run([qjs_path, str(s)], cwd=ROOT, capture_output=True, text=True)
+            if qr.returncode == 0:
+                q_out = parse_result(qr.stdout, s.name)
+                check_parity(rule, z_out, q_out, s.name, peer_label="qjs")
+                qjs_ok.add(s)
+            elif args.suite == "holdout" and node_path:
+                err_line = next((ln.strip() for ln in qr.stderr.splitlines() if ln.strip()), f"exit {qr.returncode}")
+                print(
+                    f"[bench] Warning: qjs unsupported for {s.name} ({err_line}); skipping qjs timing.",
+                    file=sys.stderr,
+                )
+                q_out = "N/A (unsupported)"
+            else:
+                raise RuntimeError(f"{s.name}: qjs failed ({qr.returncode}): {qr.stderr}")
+        need_node = is_macro or args.suite in ("classic", "holdout") or args.jitless
         n_out = "-"
         if node_path:
             nr = subprocess.run(
@@ -251,9 +278,9 @@ def main(argv=None) -> None:
             )
             if nr.returncode == 0:
                 n_out = parse_result(nr.stdout, s.name)
-            elif is_macro or args.jitless:
+            elif need_node:
                 raise RuntimeError(f"{s.name}: node failed ({nr.returncode}): {nr.stderr}")
-        if is_macro or args.jitless:
+        if need_node:
             check_parity(rule, z_out, n_out, s.name, peer_label="node --jitless" if args.jitless else "node")
         label = f"macro/{s.name}" if (args.suite == "all" and is_macro) else s.name
         parity_rows.append((label, rule, z_out, q_out, n_out))
@@ -264,7 +291,7 @@ def main(argv=None) -> None:
     raw_samples = []
     for s, is_macro in scripts:
         engines: list[tuple[str, list[str]]] = [("zqjs", [zqjs_bin, str(s)])]
-        if qjs_path:
+        if qjs_path and s in qjs_ok:
             engines.append(("qjs", [qjs_path, str(s)]))
         if args.jitless:
             assert node_path is not None
@@ -292,7 +319,7 @@ def main(argv=None) -> None:
         n_med = statistics.median(n_times) if n_times else None
 
         z_rss = measure_rss_mac([zqjs_bin, str(s)])
-        q_rss = measure_rss_mac([qjs_path, str(s)]) if qjs_path else None
+        q_rss = measure_rss_mac([qjs_path, str(s)]) if q_times else None
         n_rss = measure_rss_mac(engines[-1][1]) if args.jitless else None
 
         label = f"macro/{s.name}" if (args.suite == "all" and is_macro) else s.name
@@ -328,7 +355,14 @@ def main(argv=None) -> None:
         bench_c_out = run_cmd(["zig", "build", "bench-c"]).stdout.strip()
 
     # Write baseline report
-    title = "# ZQJS Performance Baseline" if args.suite != "macro" else "# ZQJS Macro Performance Baseline"
+    title_by_suite = {
+        "micro": "# ZQJS Performance Baseline",
+        "all": "# ZQJS Performance Baseline",
+        "macro": "# ZQJS Macro Performance Baseline",
+        "classic": "# ZQJS Classic Performance Baseline",
+        "holdout": "# ZQJS Holdout Performance Baseline",
+    }
+    title = title_by_suite[args.suite]
     proto_suffix = "; 30x3,600 runs for C frame loop" if run_embedding else ""
     qjs_env_line = (
         f"- **QuickJS CLI:** `{qjs_path}` — `{qjs_ver}` (SHA-256: `{qjs_sha}`)"

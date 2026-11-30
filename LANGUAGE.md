@@ -347,7 +347,8 @@ evaluated); reading an undeclared global throws a **ReferenceError**.
 - **ES Modules (M42, M48, D72, D78):**
   - Static `import`/`export` (default, named, `* as ns`, re-exports, side-effect imports), live bindings, cyclic graphs, `import.meta`, dynamic `import(specifier)`, and module top-level `await` / `for await`.
 - **Binary Data, `BigInt`, Weak Collections, `Proxy`/`Reflect`, `Date`, `structuredClone` & ES2024/2025 Built-ins (M43–M51, D73–D81):**
-  - `ArrayBuffer` (with `detached`, `transfer`, `transferToFixedLength`), all 11 `TypedArray` views (`Int8`..`Float64`, `BigInt64Array`, `BigUint64Array`), and `DataView`.
+  - `ArrayBuffer` (with `detached`, `transfer`, `transferToFixedLength`), all 12 `TypedArray` views (`Int8`..`Float64`, ES2025 `Float16Array`, `BigInt64Array`, `BigUint64Array`), and `DataView` (including `getFloat16`/`setFloat16`).
+  - `Math.f16round` (ES2025) and `Math.sumPrecise` (ES2026, exact sum with a single final rounding).
   - Arbitrary-precision `BigInt` (`10n`, `0xffn`, `BigInt(...)`, `asIntN`/`asUintN`, bounded by `Limits.max_bigint_bits` and `rt.steps`).
   - `WeakMap` and `WeakSet` (ephemeron GC, ES2023 `CanBeHeldWeakly` keys including non-registered symbols).
   - `Proxy`, `Proxy.revocable`, and `Reflect` (all 13 traps/methods with invariant checks).

@@ -443,7 +443,6 @@ test "M14.4: unsupported iterables, Iterator.prototype methods, and member for-o
 }
 
 test "M15.1: JSON.parse unsupported properties, new JSON(), nesting limit, and OOM" {
-    try expectUnsupported("JSON.rawJSON;", "", "('rawJSON')");
     for (support.engines) |engine| {
         var r_bad = try support.run(testing.allocator, "JSON.parse('{', function () {});", .{}, engine, .normal);
         defer r_bad.deinit(testing.allocator);
@@ -461,6 +460,58 @@ test "M15.1: JSON.parse unsupported properties, new JSON(), nesting limit, and O
     const OomCtx = struct {
         fn runOnce(alloc: std.mem.Allocator) !void {
             var r = try support.run(alloc, "JSON.parse('{\"a\":[1,true,null,\"\\\\u0041\"]}');", .{}, .vm, .normal);
+            defer r.deinit(alloc);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing.allocator, OomCtx.runOnce, .{});
+}
+
+test "ES2026 json-parse-with-source: rawJSON, isRawJSON, reviver context.source, stringify, and OOM" {
+    const src =
+        \\const r = JSON.rawJSON("9007199254740993");
+        \\print(JSON.isRawJSON(r), JSON.isRawJSON({ rawJSON: "1" }), JSON.isRawJSON(new Proxy(r, {})), JSON.isRawJSON(1));
+        \\print(Object.getPrototypeOf(r) === null, Object.isFrozen(r), r.rawJSON);
+        \\const d = Object.getOwnPropertyDescriptor(r, "rawJSON");
+        \\print(d.value, d.writable, d.enumerable, d.configurable);
+        \\print(JSON.stringify({ big: r, arr: [JSON.rawJSON('"\\u0041"'), JSON.rawJSON("true"), r] }));
+        \\const seen = [];
+        \\JSON.parse('{"a": 1.00, "a": 9007199254740993, "b": "\\u0041", "c": [true, null, -0], "d": {"x": 1}}', function (k, v, ctx) {
+        \\    if (k === "a") this.b = "mutated";
+        \\    seen.push(k + ":" + ("source" in ctx ? ctx.source : "<none>"));
+        \\    return v;
+        \\});
+        \\print(seen.join("|"));
+        \\const errs = [];
+        \\for (const bad of ["", " 1", "1 ", "{}", "[]", "01", "undefined"]) {
+        \\    try { JSON.rawJSON(bad); errs.push("ok"); } catch (e) { errs.push(e.name); }
+        \\}
+        \\print(errs.join(","));
+    ;
+    const expected =
+        \\true false false false
+        \\true true 9007199254740993
+        \\9007199254740993 false true false
+        \\{"big":9007199254740993,"arr":["\u0041",true,9007199254740993]}
+        \\a:9007199254740993|b:<none>|0:true|1:null|2:-0|c:<none>|x:1|d:<none>|:<none>
+        \\SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError
+        \\
+    ;
+    for (support.engines) |engine| {
+        var r = try support.run(testing.allocator, src, .{}, engine, .normal);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqualStrings("", r.err);
+        try testing.expectEqualStrings(expected, r.out);
+    }
+
+    const OomCtx = struct {
+        fn runOnce(alloc: std.mem.Allocator) !void {
+            var r = try support.run(
+                alloc,
+                "const r = JSON.rawJSON('12345678901234567890'); JSON.stringify({ r }); JSON.parse('{\"a\":1,\"b\":[2]}', (k, v, c) => c.source ?? v);",
+                .{},
+                .vm,
+                .normal,
+            );
             defer r.deinit(alloc);
         }
     };

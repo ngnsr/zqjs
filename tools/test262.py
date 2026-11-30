@@ -73,7 +73,6 @@ DEFAULT_SKIP_FEATURES = {
     "iterator-includes",
     "await-dictionary",
     "Iterator.prototype.join",
-    "json-parse-with-source",
     "joint-iteration",
     "iterator-sequencing",
 }

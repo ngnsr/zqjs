@@ -1582,6 +1582,30 @@ test "M15.2: JSON.stringify and parse round-trips under GC pressure" {
     }
 }
 
+test "ES2026 json-parse-with-source survives GC pressure (rawJSON WeakMap + reviver snapshot)" {
+    const src =
+        \\let kept = [];
+        \\for (let i = 0; i < 200; i++) {
+        \\    let raw = JSON.rawJSON("900719925474099" + (i % 10));
+        \\    let s = JSON.stringify({ n: raw, a: [raw] });
+        \\    let parsed = JSON.parse(s, function (k, v, ctx) {
+        \\        if (k === "n") return JSON.rawJSON(ctx.source);
+        \\        return v;
+        \\    });
+        \\    if (i % 50 === 0) kept.push(parsed.n);
+        \\}
+        \\print(kept.length, kept.every(JSON.isRawJSON), JSON.stringify(kept));
+    ;
+    for ([_]zqjs.Engine{ .vm, .treewalk }) |engine| {
+        var r = try support.run(testing.allocator, src, .{}, engine, .normal);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqualStrings(
+            "4 true [9007199254740990,9007199254740990,9007199254740990,9007199254740990]\n",
+            r.out,
+        );
+    }
+}
+
 test "M16.2: Array/Map/Set callbacks keep result arrays, accumulators, and elements rooted across GC" {
     const src =
         \\const srcArr = [];

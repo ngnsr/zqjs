@@ -80,6 +80,16 @@ def parse_args(argv=None) -> argparse.Namespace:
         action="store_true",
         help="Reuse existing zig-out/bin/zqjs instead of running zig build.",
     )
+    parser.add_argument(
+        "--jitless",
+        action="store_true",
+        help="Also run `node --jitless` (V8 Ignition pure interpreter) alongside zqjs/qjs and include its ratio.",
+    )
+    parser.add_argument(
+        "--filter",
+        default=None,
+        help="Only run benchmark scripts whose filename contains this substring (skips embedding harnesses).",
+    )
     args = parser.parse_args(argv)
     if args.runs < 1:
         parser.error("--runs must be >= 1")
@@ -126,13 +136,25 @@ def check_parity(rule: str, z_val: str, q_val: str, name: str, peer_label: str =
             raise RuntimeError(f"{name} parity mismatch: zqjs={z_val!r} {peer_label}={q_val!r}")
 
 
-def time_cli(exe: str, script: Path) -> float:
+def time_argv(argv: list[str], label: str) -> float:
     t0 = time.perf_counter_ns()
-    res = subprocess.run([exe, str(script)], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(argv, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     dt = (time.perf_counter_ns() - t0) / 1e6
     if res.returncode != 0:
-        raise RuntimeError(f"{exe} {script} failed ({res.returncode}): {res.stderr}")
+        raise RuntimeError(f"{label} failed ({res.returncode}): {res.stderr}")
     return dt
+
+
+def time_cli(exe: str, script: Path) -> float:
+    return time_argv([exe, str(script)], f"{exe} {script}")
+
+
+def node_eval_argv(node_path: str, script: Path, jitless: bool = False) -> list[str]:
+    argv = [node_path]
+    if jitless:
+        argv.append("--jitless")
+    argv.extend(["-e", f"const print = console.log;\n{script.read_text()}"])
+    return argv
 
 
 def measure_rss_mac(argv) -> int | None:
@@ -165,14 +187,23 @@ def main(argv=None) -> None:
 
     zqjs_bin = str(zqjs_bin_path)
     qjs_path = shutil.which("qjs")
-    if not qjs_path:
-        raise RuntimeError("qjs not found in PATH")
     node_path = shutil.which("node")
 
-    qjs_ver = subprocess.run(
-        [qjs_path, "--help"], capture_output=True, text=True
-    ).stdout.splitlines()[0].strip()
-    qjs_sha = sha256_file(Path(qjs_path))
+    if not qjs_path and not args.jitless:
+        raise RuntimeError("qjs not found in PATH")
+    if args.jitless and not node_path:
+        raise RuntimeError("node not found in PATH (required for --jitless)")
+    if not qjs_path and args.jitless:
+        print("[bench] Warning: qjs not found in PATH; benchmarking zqjs vs node --jitless only.", file=sys.stderr)
+
+    qjs_ver = None
+    qjs_sha = None
+    if qjs_path:
+        qjs_ver = subprocess.run(
+            [qjs_path, "--help"], capture_output=True, text=True
+        ).stdout.splitlines()[0].strip()
+        qjs_sha = sha256_file(Path(qjs_path))
+    node_ver = run_cmd([node_path, "--version"]).stdout.strip() if node_path else None
     zig_ver = run_cmd(["zig", "version"]).stdout.strip()
 
     power_info = "unknown"
@@ -187,64 +218,106 @@ def main(argv=None) -> None:
         scripts.extend((s, False) for s in sorted(MICRO_DIR.glob("*.js")))
     if args.suite in ("macro", "all"):
         scripts.extend((s, True) for s in sorted(MACRO_DIR.glob("*.js")))
+    if args.filter:
+        scripts = [(s, is_macro) for s, is_macro in scripts if args.filter in s.name]
 
     if not scripts:
-        raise RuntimeError(f"No benchmark scripts found for suite={args.suite!r}")
+        raise RuntimeError(f"No benchmark scripts found for suite={args.suite!r}, filter={args.filter!r}")
 
     if any(is_macro for _, is_macro in scripts) and not node_path:
         raise RuntimeError("node not found in PATH (required for macro parity check)")
 
     # 1. Correctness parity check
-    print("[bench] Checking normalized result parity (zqjs vs qjs" + (" vs node" if args.suite in ("macro", "all") else "") + ")...")
+    peers = []
+    if qjs_path:
+        peers.append("qjs")
+    if args.jitless:
+        peers.append("node --jitless")
+    elif args.suite in ("macro", "all"):
+        peers.append("node")
+    print(f"[bench] Checking normalized result parity (zqjs vs {' vs '.join(peers)})...")
     parity_rows = []
     for s, is_macro in scripts:
         rule = BENCH_RULES.get(s.name, "exact_int")
         z_out = parse_result(run_cmd([zqjs_bin, str(s)]).stdout, s.name)
-        q_out = parse_result(run_cmd([qjs_path, str(s)]).stdout, s.name)
-        check_parity(rule, z_out, q_out, s.name, peer_label="qjs")
+        q_out = "-"
+        if qjs_path:
+            q_out = parse_result(run_cmd([qjs_path, str(s)]).stdout, s.name)
+            check_parity(rule, z_out, q_out, s.name, peer_label="qjs")
         n_out = "-"
         if node_path:
-            nr = subprocess.run([node_path, "-e", f"const print = console.log;\n{s.read_text()}"], capture_output=True, text=True)
+            nr = subprocess.run(
+                node_eval_argv(node_path, s, jitless=args.jitless), capture_output=True, text=True
+            )
             if nr.returncode == 0:
                 n_out = parse_result(nr.stdout, s.name)
-            elif is_macro:
+            elif is_macro or args.jitless:
                 raise RuntimeError(f"{s.name}: node failed ({nr.returncode}): {nr.stderr}")
-        if is_macro:
-            check_parity(rule, z_out, n_out, s.name, peer_label="node")
+        if is_macro or args.jitless:
+            check_parity(rule, z_out, n_out, s.name, peer_label="node --jitless" if args.jitless else "node")
         label = f"macro/{s.name}" if (args.suite == "all" and is_macro) else s.name
         parity_rows.append((label, rule, z_out, q_out, n_out))
 
-    # 2. Alternating CLI-to-CLI timings
+    # 2. Alternating / rotated CLI-to-CLI timings
     print("[bench] Running alternating CLI-to-CLI benchmarks...")
     cli_rows = []
     raw_samples = []
     for s, is_macro in scripts:
-        for _ in range(args.warmups):
-            time_cli(zqjs_bin, s)
-            time_cli(qjs_path, s)
+        engines: list[tuple[str, list[str]]] = [("zqjs", [zqjs_bin, str(s)])]
+        if qjs_path:
+            engines.append(("qjs", [qjs_path, str(s)]))
+        if args.jitless:
+            assert node_path is not None
+            engines.append(("node_jitless", node_eval_argv(node_path, s, jitless=True)))
 
-        z_times = []
-        q_times = []
+        for _ in range(args.warmups):
+            for eng_name, eng_argv in engines:
+                time_argv(eng_argv, f"{eng_name} {s.name}")
+
+        timings: dict[str, list[float]] = {name: [] for name, _ in engines}
         order = []
+        n_eng = len(engines)
         for i in range(args.runs):
-            if i % 2 == 0:
-                order.append("zqjs->qjs")
-                z_times.append(time_cli(zqjs_bin, s))
-                q_times.append(time_cli(qjs_path, s))
-            else:
-                order.append("qjs->zqjs")
-                q_times.append(time_cli(qjs_path, s))
-                z_times.append(time_cli(zqjs_bin, s))
+            rot = engines[i % n_eng :] + engines[: i % n_eng]
+            order.append("->".join(name for name, _ in rot))
+            for eng_name, eng_argv in rot:
+                timings[eng_name].append(time_argv(eng_argv, f"{eng_name} {s.name}"))
+
+        z_times = timings["zqjs"]
+        q_times = timings.get("qjs")
+        n_times = timings.get("node_jitless")
 
         z_med = statistics.median(z_times)
-        q_med = statistics.median(q_times)
-        z_rss = measure_rss_mac([zqjs_bin, str(s)])
-        q_rss = measure_rss_mac([qjs_path, str(s)])
-        label = f"macro/{s.name}" if (args.suite == "all" and is_macro) else s.name
-        cli_rows.append((label, z_med, min(z_times), max(z_times), q_med, min(q_times), max(q_times), z_med / q_med, z_rss, q_rss))
-        raw_samples.append((label, order, z_times, q_times))
+        q_med = statistics.median(q_times) if q_times else None
+        n_med = statistics.median(n_times) if n_times else None
 
-    run_embedding = args.suite in ("micro", "all")
+        z_rss = measure_rss_mac([zqjs_bin, str(s)])
+        q_rss = measure_rss_mac([qjs_path, str(s)]) if qjs_path else None
+        n_rss = measure_rss_mac(engines[-1][1]) if args.jitless else None
+
+        label = f"macro/{s.name}" if (args.suite == "all" and is_macro) else s.name
+        cli_rows.append(
+            (
+                label,
+                z_med,
+                min(z_times),
+                max(z_times),
+                q_med,
+                min(q_times) if q_times else None,
+                max(q_times) if q_times else None,
+                (z_med / q_med) if q_med else None,
+                n_med,
+                min(n_times) if n_times else None,
+                max(n_times) if n_times else None,
+                (z_med / n_med) if n_med else None,
+                z_rss,
+                q_rss,
+                n_rss,
+            )
+        )
+        raw_samples.append((label, order, z_times, q_times, n_times))
+
+    run_embedding = args.suite in ("micro", "all") and not args.filter
     if run_embedding:
         # 3. Split-phase ZQJS harness + GC workloads
         print("[bench] Running zig build bench-js -- --gc...")
@@ -257,6 +330,11 @@ def main(argv=None) -> None:
     # Write baseline report
     title = "# ZQJS Performance Baseline" if args.suite != "macro" else "# ZQJS Macro Performance Baseline"
     proto_suffix = "; 30x3,600 runs for C frame loop" if run_embedding else ""
+    qjs_env_line = (
+        f"- **QuickJS CLI:** `{qjs_path}` — `{qjs_ver}` (SHA-256: `{qjs_sha}`)"
+        if qjs_path
+        else "- **QuickJS CLI:** not installed (skipped with `--jitless`)"
+    )
     lines = [
         title,
         "",
@@ -265,26 +343,52 @@ def main(argv=None) -> None:
         f"- **Host:** {platform.system()} {platform.machine()} ({platform.platform()})",
         f"- **Power:** {power_info}",
         f"- **Zig:** `{zig_ver}` (`-Doptimize=ReleaseFast`, `smp_allocator`)",
-        f"- **QuickJS CLI:** `{qjs_path}` — `{qjs_ver}` (SHA-256: `{qjs_sha}`)",
+        qjs_env_line,
+    ]
+    if args.jitless:
+        lines.append(f"- **Node (`--jitless`):** `{node_path}` — `{node_ver}` (V8 Ignition pure interpreter)")
+    lines += [
         f"- **Protocol:** {args.warmups} warm-up + {args.runs} alternating measured runs per CLI benchmark{proto_suffix}",
         "",
         "## 1. Normalized Correctness Parity",
-        "| Benchmark | Rule | ZQJS | QuickJS | Node (ref) |",
+        f"| Benchmark | Rule | ZQJS | QuickJS | {'Node --jitless' if args.jitless else 'Node (ref)'} |",
         "|---|---|---|---|---|",
     ]
     for name, rule, zv, qv, nv in parity_rows:
         lines.append(f"| `{name}` | `{rule}` | `{zv}` | `{qv}` | `{nv}` |")
 
-    lines += [
+    table_lines: list[str] = [
         "",
         "## 2. CLI-to-CLI End-to-End Comparison (Startup + Parse + Compile + Run)",
-        "| Benchmark | ZQJS med (ms) | ZQJS [min, max] | QuickJS med (ms) | QuickJS [min, max] | Ratio (`zqjs/qjs`) | ZQJS RSS (KiB) | QuickJS RSS (KiB) |",
-        "|---|---:|---|---:|---|---:|---:|---:|",
     ]
-    for name, zm, zlo, zhi, qm, qlo, qhi, ratio, zrss, qrss in cli_rows:
+    if args.jitless:
+        table_lines += [
+            "| Benchmark | ZQJS med (ms) | ZQJS [min, max] | QuickJS med (ms) | QuickJS [min, max] | Ratio (`zqjs/qjs`) | Node `--jitless` med (ms) | Node `--jitless` [min, max] | Ratio (`zqjs/node-jitless`) | ZQJS RSS (KiB) | QuickJS RSS (KiB) | Node `--jitless` RSS (KiB) |",
+            "|---|---:|---|---:|---|---:|---:|---|---:|---:|---:|---:|",
+        ]
+    else:
+        table_lines += [
+            "| Benchmark | ZQJS med (ms) | ZQJS [min, max] | QuickJS med (ms) | QuickJS [min, max] | Ratio (`zqjs/qjs`) | ZQJS RSS (KiB) | QuickJS RSS (KiB) |",
+            "|---|---:|---|---:|---|---:|---:|---:|",
+        ]
+    for name, zm, zlo, zhi, qm, qlo, qhi, q_ratio, nm, nlo, nhi, n_ratio, zrss, qrss, nrss in cli_rows:
         z_kib = f"{zrss // 1024}" if zrss else "-"
         q_kib = f"{qrss // 1024}" if qrss else "-"
-        lines.append(f"| `{name}` | {zm:.2f} | [{zlo:.2f}, {zhi:.2f}] | {qm:.2f} | [{qlo:.2f}, {qhi:.2f}] | **{ratio:.2f}x** | {z_kib} | {q_kib} |")
+        q_med_s = f"{qm:.2f}" if qm is not None else "-"
+        q_rng_s = f"[{qlo:.2f}, {qhi:.2f}]" if (qlo is not None and qhi is not None) else "-"
+        q_rat_s = f"**{q_ratio:.2f}x**" if q_ratio is not None else "-"
+        if args.jitless:
+            n_kib = f"{nrss // 1024}" if nrss else "-"
+            assert nm is not None and nlo is not None and nhi is not None and n_ratio is not None
+            table_lines.append(
+                f"| `{name}` | {zm:.2f} | [{zlo:.2f}, {zhi:.2f}] | {q_med_s} | {q_rng_s} | {q_rat_s} "
+                f"| {nm:.2f} | [{nlo:.2f}, {nhi:.2f}] | **{n_ratio:.2f}x** | {z_kib} | {q_kib} | {n_kib} |"
+            )
+        else:
+            table_lines.append(
+                f"| `{name}` | {zm:.2f} | [{zlo:.2f}, {zhi:.2f}] | {q_med_s} | {q_rng_s} | {q_rat_s} | {z_kib} | {q_kib} |"
+            )
+    lines.extend(table_lines)
 
     if run_embedding:
         lines += [
@@ -307,14 +411,18 @@ def main(argv=None) -> None:
             "## 3. Individual CLI Sample Timings (ms, alternating order)",
         ]
 
-    for name, order, zt, qt in raw_samples:
-        z_str = ", ".join(f"{v:.2f}" for v in zt)
-        q_str = ", ".join(f"{v:.2f}" for v in qt)
-        lines.append(f"- **`{name}`** (`{order[0]}`, alternating): zqjs=[{z_str}] | qjs=[{q_str}]")
+    for name, order, zt, qt, nt in raw_samples:
+        parts = [f"zqjs=[{', '.join(f'{v:.2f}' for v in zt)}]"]
+        if qt is not None:
+            parts.append(f"qjs=[{', '.join(f'{v:.2f}' for v in qt)}]")
+        if nt is not None:
+            parts.append(f"node_jitless=[{', '.join(f'{v:.2f}' for v in nt)}]")
+        lines.append(f"- **`{name}`** (`{order[0]}`, alternating): {' | '.join(parts)}")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines) + "\n")
     print(f"[bench] Wrote {out_path}")
+    print("\n".join(table_lines[2:]))
 
 
 if __name__ == "__main__":

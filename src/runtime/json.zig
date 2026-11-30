@@ -16,25 +16,144 @@ const obj_builtins = @import("builtins/object.zig");
 
 pub const parse_native: Native = .{ .name = "parse", .length = 2, .call = jsonParse };
 pub const stringify_native: Native = .{ .name = "stringify", .length = 3, .call = jsonStringify };
+pub const raw_json_native: Native = .{ .name = "rawJSON", .length = 1, .call = jsonRawJSON };
+pub const is_raw_json_native: Native = .{ .name = "isRawJSON", .length = 1, .call = jsonIsRawJSON };
+
+fn isJsonWhitespace(u: u16) bool {
+    return u == 0x20 or u == 0x09 or u == 0x0A or u == 0x0D;
+}
+
+/// Validates that `units` is a single ECMA-404 JSON primitive with no leading/trailing
+/// JSON whitespace (ES2026 `JSON.rawJSON`).
+fn validateRawJsonPrimitive(rt: *Runtime, units: []const u16) Error!void {
+    if (units.len == 0 or isJsonWhitespace(units[0]) or isJsonWhitespace(units[units.len - 1])) {
+        return rt.throw(.SyntaxError, &.{.{ .ascii = "Invalid raw JSON text" }});
+    }
+    var p: Parser = .{
+        .rt = rt,
+        .realm = try builtins.realm(rt),
+        .units = units,
+    };
+    switch (units[0]) {
+        '{', '[' => return p.syntaxError("JSON.rawJSON cannot be an object or array"),
+        '"' => try p.scanString(),
+        't' => _ = try p.parseLiteral("true", Value.fromBool(true)),
+        'f' => _ = try p.parseLiteral("false", Value.fromBool(false)),
+        'n' => _ = try p.parseLiteral("null", .null),
+        '-', '0'...'9' => try p.scanNumber(),
+        else => return p.syntaxError("Unexpected token in JSON"),
+    }
+    if (p.pos != units.len) return p.syntaxError("Unexpected non-whitespace character after JSON");
+}
+
+fn jsonRawJSON(rt: *Runtime, _: Value, args: []const Value) Error!Value {
+    const text = if (args.len > 0) args[0] else Value.undefined;
+    const str_val = try ops.toStringValue(rt, text);
+
+    var root_buf = [_]Value{ str_val, .undefined };
+    var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
+    try roots.register(rt);
+    defer roots.unregister(rt);
+
+    try validateRawJsonPrimitive(rt, str_val.asString().units);
+
+    const r = try builtins.realm(rt);
+    const obj = try rt.heap.newObject(null);
+    root_buf[1] = Value.fromObject(obj);
+
+    const raw_json_key = try rt.heap.internAscii("rawJSON");
+    try rt.heap.defineProperty(obj, raw_json_key, .{
+        .value = root_buf[0],
+        .writable = false,
+        .enumerable = true,
+        .configurable = false,
+    });
+    obj.extensible = false;
+    try rt.heap.weakMapSet(r.raw_json_objects, .{ .obj = &obj.obj }, root_buf[0]);
+    return root_buf[1];
+}
+
+fn jsonIsRawJSON(rt: *Runtime, _: Value, args: []const Value) Error!Value {
+    const v = if (args.len > 0) args[0] else Value.undefined;
+    if (!v.isObject()) return Value.fromBool(false);
+    const r = try builtins.realm(rt);
+    return Value.fromBool(heap_mod.Heap.weakMapHas(r.raw_json_objects, .{ .obj = &v.asObject().obj }));
+}
+
+const ObjectMap = std.AutoHashMapUnmanaged(object.Key, u32);
+
+const ParseNode = struct {
+    val: Value,
+    kind: union(enum) {
+        primitive: struct { start: usize, end: usize },
+        array: struct { start: usize, len: usize },
+        object: usize,
+    },
+};
+
+/// Records initial parsed values and primitive source spans for `JSON.parse(text, reviver)`
+/// (`json-parse-with-source`, ES2026). Allocated only when a callable reviver is supplied.
+const ParseSnapshot = struct {
+    units: []const u16,
+    text_val: Value,
+    nodes: std.ArrayList(ParseNode) = .empty,
+    elements: std.ArrayList(u32) = .empty,
+    objects: std.ArrayList(ObjectMap) = .empty,
+
+    fn deinit(self: *ParseSnapshot, gpa: std.mem.Allocator) void {
+        for (self.objects.items) |*m| m.deinit(gpa);
+        self.objects.deinit(gpa);
+        self.elements.deinit(gpa);
+        self.nodes.deinit(gpa);
+    }
+
+    fn mark(ctx: *anyopaque, h: *heap_mod.Heap) void {
+        const self: *ParseSnapshot = @ptrCast(@alignCast(ctx));
+        h.markValue(self.text_val);
+        for (self.nodes.items) |n| h.markValue(n.val);
+        for (self.objects.items) |*m| {
+            var it = m.keyIterator();
+            while (it.next()) |k| switch (k.*) {
+                .atom => |a| h.markObj(&a.obj),
+                .symbol => |sym| h.markObj(&sym.obj),
+                .index => {},
+            };
+        }
+    }
+};
 
 fn jsonParse(rt: *Runtime, _: Value, args: []const Value) Error!Value {
     const text = if (args.len > 0) args[0] else Value.undefined;
-    const units = try toStringUnits(rt, text);
-    const val = try parse(rt, units);
-    if (args.len >= 2 and args[1].isFunction()) {
-        const reviver = args[1];
-        const r = try builtins.realm(rt);
-        const root = try rt.heap.newObject(r.object_prototype);
-        const empty_str = try rt.heap.internAscii("");
-        var root_buf = [_]Value{ Value.fromObject(root), reviver, val, Value.fromString(empty_str) };
-        var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
-        try roots.register(rt);
-        defer roots.unregister(rt);
+    const text_val = try ops.toStringValue(rt, text);
+    const has_reviver = args.len >= 2 and args[1].isFunction();
+    const reviver = if (has_reviver) args[1] else Value.undefined;
 
-        try object.define(rt, root, object.namedAtom(empty_str), val);
-        return internalizeJSONProperty(rt, root, object.namedAtom(empty_str), Value.fromString(empty_str), reviver, 0);
+    var text_roots_buf = [_]Value{ text_val, reviver };
+    var text_roots: rt_mod.ValueRoots = .{ .values = &text_roots_buf };
+    try text_roots.register(rt);
+    defer text_roots.unregister(rt);
+
+    const units = text_val.asString().units;
+    if (!has_reviver) {
+        return parse(rt, units);
     }
-    return val;
+
+    var snap: ParseSnapshot = .{ .units = units, .text_val = text_val };
+    defer snap.deinit(rt.gpa);
+    try rt.addRoots(.{ .ctx = &snap, .mark = ParseSnapshot.mark });
+    defer rt.removeRoots(&snap);
+
+    const parsed = try parseWithSnapshot(rt, units, &snap);
+    const r = try builtins.realm(rt);
+    const root = try rt.heap.newObject(r.object_prototype);
+    const empty_str = try rt.heap.internAscii("");
+    var root_buf = [_]Value{ Value.fromObject(root), parsed.val, Value.fromString(empty_str) };
+    var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
+    try roots.register(rt);
+    defer roots.unregister(rt);
+
+    try object.define(rt, root, object.namedAtom(empty_str), parsed.val);
+    return internalizeJSONProperty(rt, root, object.namedAtom(empty_str), Value.fromString(empty_str), reviver, &snap, parsed.node, 0);
 }
 
 const KeySliceRoot = struct {
@@ -86,6 +205,8 @@ fn internalizeJSONProperty(
     key: object.Key,
     name_val: Value,
     reviver: Value,
+    snap: *const ParseSnapshot,
+    node_id: ?u32,
     depth: u16,
 ) Error!Value {
     if (depth >= rt.limits.max_nesting_depth) return rt.limit(.nesting_depth);
@@ -94,6 +215,11 @@ fn internalizeJSONProperty(
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
+
+    const matched_node: ?ParseNode = if (node_id) |nid| blk: {
+        const n = snap.nodes.items[nid];
+        break :blk if (common.sameValue(val, n.val)) n else null;
+    } else null;
 
     if (val.isObject()) {
         const val_obj = val.asObject();
@@ -112,7 +238,11 @@ fn internalizeJSONProperty(
                     .{ .index = @intCast(i) }
                 else
                     .{ .atom = try rt.heap.internAscii(idx_str) };
-                const new_elem = try internalizeJSONProperty(rt, val_obj, elem_key, prop_val, reviver, depth + 1);
+                const child_nid: ?u32 = if (matched_node) |mn| switch (mn.kind) {
+                    .array => |a| if (i < a.len) snap.elements.items[a.start + @as(usize, @intCast(i))] else null,
+                    else => null,
+                } else null;
+                const new_elem = try internalizeJSONProperty(rt, val_obj, elem_key, prop_val, reviver, snap, child_nid, depth + 1);
                 root_buf[5] = new_elem;
                 if (new_elem.isUndefined()) {
                     _ = try object.delete(rt, val, elem_key);
@@ -142,7 +272,11 @@ fn internalizeJSONProperty(
                 };
                 const prop_val: Value = Value.fromString(prop_str);
                 root_buf[4] = prop_val;
-                const new_elem = try internalizeJSONProperty(rt, val_obj, k, prop_val, reviver, depth + 1);
+                const child_nid: ?u32 = if (matched_node) |mn| switch (mn.kind) {
+                    .object => |map_idx| snap.objects.items[map_idx].get(k),
+                    else => null,
+                } else null;
+                const new_elem = try internalizeJSONProperty(rt, val_obj, k, prop_val, reviver, snap, child_nid, depth + 1);
                 root_buf[5] = new_elem;
                 if (new_elem.isUndefined()) {
                     _ = try object.delete(rt, val, k);
@@ -155,18 +289,28 @@ fn internalizeJSONProperty(
         }
     }
 
-    return rt.callCallable(reviver, Value.fromObject(holder), &.{ name_val, val });
+    const r = try builtins.realm(rt);
+    const context = try rt.heap.newObject(r.object_prototype);
+    root_buf[4] = Value.fromObject(context);
+    if (!val.isObjectLike()) {
+        if (matched_node) |mn| {
+            if (mn.kind == .primitive) {
+                const span = mn.kind.primitive;
+                const src_str = try rt.heap.newString(&.{.{ .utf16 = snap.units[span.start..span.end] }});
+                root_buf[5] = Value.fromString(src_str);
+                const src_key = try rt.heap.internAscii("source");
+                try object.define(rt, context, object.namedAtom(src_key), root_buf[5]);
+            }
+        }
+    }
+
+    return rt.callCallable(reviver, Value.fromObject(holder), &.{ name_val, val, root_buf[4] });
 }
 
-fn toStringUnits(rt: *Runtime, v: Value) Error![]const u16 {
-    if (v.isString()) return v.asString().units;
-    var buf: ops.NumberBuf = undefined;
-    const piece = try ops.toPiece(rt, v, &buf);
-    return switch (piece) {
-        .utf16 => |u| u,
-        .ascii => (try rt.heap.newString(&.{piece})).units,
-    };
-}
+const ParseResult = struct {
+    val: Value,
+    node: u32 = 0,
+};
 
 pub fn parse(rt: *Runtime, units: []const u16) Error!Value {
     const r = try builtins.realm(rt);
@@ -177,16 +321,33 @@ pub fn parse(rt: *Runtime, units: []const u16) Error!Value {
     };
     defer p.str_buf.deinit(rt.gpa);
 
-    const val = try p.parseValue();
+    const res = try p.parseValue();
     p.skipWhitespace();
     if (p.pos < p.units.len) return p.syntaxError("Unexpected non-whitespace character after JSON");
-    return val;
+    return res.val;
+}
+
+fn parseWithSnapshot(rt: *Runtime, units: []const u16, snap: *ParseSnapshot) Error!ParseResult {
+    const r = try builtins.realm(rt);
+    var p: Parser = .{
+        .rt = rt,
+        .realm = r,
+        .units = units,
+        .snap = snap,
+    };
+    defer p.str_buf.deinit(rt.gpa);
+
+    const res = try p.parseValue();
+    p.skipWhitespace();
+    if (p.pos < p.units.len) return p.syntaxError("Unexpected non-whitespace character after JSON");
+    return res;
 }
 
 const Parser = struct {
     rt: *Runtime,
     realm: *const builtins.Realm,
     units: []const u16,
+    snap: ?*ParseSnapshot = null,
     pos: usize = 0,
     depth: u16 = 0,
     str_buf: std.ArrayList(u16) = .empty,
@@ -197,39 +358,67 @@ const Parser = struct {
 
     fn skipWhitespace(p: *Parser) void {
         while (p.pos < p.units.len) {
-            switch (p.units[p.pos]) {
-                0x20, 0x09, 0x0A, 0x0D => p.pos += 1,
-                else => return,
+            if (isJsonWhitespace(p.units[p.pos])) {
+                p.pos += 1;
+            } else {
+                return;
             }
         }
     }
 
-    fn parseValue(p: *Parser) Error!Value {
+    fn parseValue(p: *Parser) Error!ParseResult {
         p.skipWhitespace();
         if (p.pos >= p.units.len) return p.syntaxError("Unexpected end of JSON input");
-        return switch (p.units[p.pos]) {
-            '{' => p.parseObject(),
-            '[' => p.parseArray(),
+        const start = p.pos;
+        const val: Value = switch (p.units[p.pos]) {
+            '{' => return p.parseObject(),
+            '[' => return p.parseArray(),
             '"' => Value.fromString(try p.parseString()),
-            't' => p.parseLiteral("true", Value.fromBool(true)),
-            'f' => p.parseLiteral("false", Value.fromBool(false)),
-            'n' => p.parseLiteral("null", .null),
-            '-', '0'...'9' => p.parseNumber(),
-            else => p.syntaxError("Unexpected token in JSON"),
+            't' => try p.parseLiteral("true", Value.fromBool(true)),
+            'f' => try p.parseLiteral("false", Value.fromBool(false)),
+            'n' => try p.parseLiteral("null", .null),
+            '-', '0'...'9' => try p.parseNumber(),
+            else => return p.syntaxError("Unexpected token in JSON"),
         };
+        if (p.snap) |snap| {
+            const node_id: u32 = @intCast(snap.nodes.items.len);
+            try snap.nodes.append(p.rt.gpa, .{
+                .val = val,
+                .kind = .{ .primitive = .{ .start = start, .end = p.pos } },
+            });
+            return .{ .val = val, .node = node_id };
+        }
+        return .{ .val = val };
     }
 
-    fn parseObject(p: *Parser) Error!Value {
+    fn parseObject(p: *Parser) Error!ParseResult {
         if (p.depth >= p.rt.limits.max_nesting_depth) return p.rt.limit(.nesting_depth);
         p.depth += 1;
         defer p.depth -= 1;
 
         p.pos += 1; // '{'
         const obj = try p.rt.heap.newObject(p.realm.object_prototype);
+        var root_buf = [_]Value{ Value.fromObject(obj), .undefined, .undefined };
+        var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
+        try roots.register(p.rt);
+        defer roots.unregister(p.rt);
+
+        var node_id: u32 = 0;
+        var map_idx: usize = 0;
+        if (p.snap) |snap| {
+            map_idx = snap.objects.items.len;
+            try snap.objects.append(p.rt.gpa, .{});
+            node_id = @intCast(snap.nodes.items.len);
+            try snap.nodes.append(p.rt.gpa, .{
+                .val = Value.fromObject(obj),
+                .kind = .{ .object = map_idx },
+            });
+        }
+
         p.skipWhitespace();
         if (p.pos < p.units.len and p.units[p.pos] == '}') {
             p.pos += 1;
-            return Value.fromObject(obj);
+            return .{ .val = Value.fromObject(obj), .node = node_id };
         }
 
         while (true) {
@@ -239,52 +428,144 @@ const Parser = struct {
             }
             const key_units = try p.parseStringUnits();
             const key = try object.keyUnits(p.rt, key_units);
+            root_buf[1] = if (key == .atom) Value.fromString(key.atom) else .undefined;
             p.skipWhitespace();
             if (p.pos >= p.units.len or p.units[p.pos] != ':') {
                 return p.syntaxError("Expected ':' after property name in JSON");
             }
             p.pos += 1;
-            const val = try p.parseValue();
-            try object.define(p.rt, obj, key, val);
+            const child = try p.parseValue();
+            root_buf[2] = child.val;
+            try object.define(p.rt, obj, key, child.val);
+            if (p.snap) |snap| {
+                try snap.objects.items[map_idx].put(p.rt.gpa, key, child.node);
+            }
+            root_buf[1] = .undefined;
+            root_buf[2] = .undefined;
             p.skipWhitespace();
             if (p.pos >= p.units.len) return p.syntaxError("Unexpected end of JSON input");
             switch (p.units[p.pos]) {
                 ',' => p.pos += 1,
                 '}' => {
                     p.pos += 1;
-                    return Value.fromObject(obj);
+                    return .{ .val = Value.fromObject(obj), .node = node_id };
                 },
                 else => return p.syntaxError("Expected ',' or '}' in JSON object"),
             }
         }
     }
 
-    fn parseArray(p: *Parser) Error!Value {
+    fn parseArray(p: *Parser) Error!ParseResult {
         if (p.depth >= p.rt.limits.max_nesting_depth) return p.rt.limit(.nesting_depth);
         p.depth += 1;
         defer p.depth -= 1;
 
         p.pos += 1; // '['
         const arr = try p.rt.heap.newArray(p.realm.array_prototype);
+        var root_buf = [_]Value{ Value.fromObject(arr), .undefined };
+        var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
+        try roots.register(p.rt);
+        defer roots.unregister(p.rt);
+
+        var node_id: u32 = 0;
+        var elems: std.ArrayList(u32) = .empty;
+        defer elems.deinit(p.rt.gpa);
+        if (p.snap) |snap| {
+            node_id = @intCast(snap.nodes.items.len);
+            try snap.nodes.append(p.rt.gpa, .{
+                .val = Value.fromObject(arr),
+                .kind = .{ .array = .{ .start = 0, .len = 0 } },
+            });
+        }
+
         p.skipWhitespace();
         if (p.pos < p.units.len and p.units[p.pos] == ']') {
             p.pos += 1;
-            return Value.fromObject(arr);
+            return .{ .val = Value.fromObject(arr), .node = node_id };
         }
 
         while (true) {
-            const val = try p.parseValue();
-            try p.rt.heap.appendElement(arr, val);
+            const child = try p.parseValue();
+            root_buf[1] = child.val;
+            try p.rt.heap.appendElement(arr, child.val);
+            if (p.snap != null) try elems.append(p.rt.gpa, child.node);
+            root_buf[1] = .undefined;
             p.skipWhitespace();
             if (p.pos >= p.units.len) return p.syntaxError("Unexpected end of JSON input");
             switch (p.units[p.pos]) {
                 ',' => p.pos += 1,
                 ']' => {
                     p.pos += 1;
-                    return Value.fromObject(arr);
+                    if (p.snap) |snap| {
+                        const start = snap.elements.items.len;
+                        try snap.elements.appendSlice(p.rt.gpa, elems.items);
+                        snap.nodes.items[node_id].kind = .{ .array = .{ .start = start, .len = elems.items.len } };
+                    }
+                    return .{ .val = Value.fromObject(arr), .node = node_id };
                 },
                 else => return p.syntaxError("Expected ',' or ']' in JSON array"),
             }
+        }
+    }
+
+    fn scanString(p: *Parser) Error!void {
+        p.pos += 1; // opening '"'
+        while (p.pos < p.units.len) {
+            const u = p.units[p.pos];
+            if (u == '"') {
+                p.pos += 1;
+                return;
+            }
+            if (u < 0x20) return p.syntaxError("Unescaped control character in JSON string");
+            if (u == '\\') {
+                p.pos += 1;
+                if (p.pos >= p.units.len) return p.syntaxError("Unterminated string in JSON");
+                const esc = p.units[p.pos];
+                p.pos += 1;
+                switch (esc) {
+                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {},
+                    'u' => _ = try p.parseHex4(),
+                    else => return p.syntaxError("Bad escaped character in JSON"),
+                }
+            } else {
+                p.pos += 1;
+            }
+        }
+        return p.syntaxError("Unterminated string in JSON");
+    }
+
+    fn scanNumber(p: *Parser) Error!void {
+        if (p.units[p.pos] == '-') {
+            p.pos += 1;
+            if (p.pos >= p.units.len) return p.syntaxError("Invalid number in JSON");
+        }
+        if (p.units[p.pos] == '0') {
+            p.pos += 1;
+            if (p.pos < p.units.len and isDigit(p.units[p.pos])) {
+                return p.syntaxError("Unexpected number in JSON");
+            }
+        } else if (p.units[p.pos] >= '1' and p.units[p.pos] <= '9') {
+            p.pos += 1;
+            while (p.pos < p.units.len and isDigit(p.units[p.pos])) p.pos += 1;
+        } else {
+            return p.syntaxError("Invalid number in JSON");
+        }
+
+        if (p.pos < p.units.len and p.units[p.pos] == '.') {
+            p.pos += 1;
+            if (p.pos >= p.units.len or !isDigit(p.units[p.pos])) {
+                return p.syntaxError("Invalid number in JSON");
+            }
+            while (p.pos < p.units.len and isDigit(p.units[p.pos])) p.pos += 1;
+        }
+
+        if (p.pos < p.units.len and (p.units[p.pos] == 'e' or p.units[p.pos] == 'E')) {
+            p.pos += 1;
+            if (p.pos < p.units.len and (p.units[p.pos] == '+' or p.units[p.pos] == '-')) p.pos += 1;
+            if (p.pos >= p.units.len or !isDigit(p.units[p.pos])) {
+                return p.syntaxError("Invalid number in JSON");
+            }
+            while (p.pos < p.units.len and isDigit(p.units[p.pos])) p.pos += 1;
         }
     }
 
@@ -356,38 +637,7 @@ const Parser = struct {
 
     fn parseNumber(p: *Parser) Error!Value {
         const start = p.pos;
-        if (p.units[p.pos] == '-') {
-            p.pos += 1;
-            if (p.pos >= p.units.len) return p.syntaxError("Invalid number in JSON");
-        }
-        if (p.units[p.pos] == '0') {
-            p.pos += 1;
-            if (p.pos < p.units.len and isDigit(p.units[p.pos])) {
-                return p.syntaxError("Unexpected number in JSON");
-            }
-        } else if (p.units[p.pos] >= '1' and p.units[p.pos] <= '9') {
-            p.pos += 1;
-            while (p.pos < p.units.len and isDigit(p.units[p.pos])) p.pos += 1;
-        } else {
-            return p.syntaxError("Invalid number in JSON");
-        }
-
-        if (p.pos < p.units.len and p.units[p.pos] == '.') {
-            p.pos += 1;
-            if (p.pos >= p.units.len or !isDigit(p.units[p.pos])) {
-                return p.syntaxError("Invalid number in JSON");
-            }
-            while (p.pos < p.units.len and isDigit(p.units[p.pos])) p.pos += 1;
-        }
-
-        if (p.pos < p.units.len and (p.units[p.pos] == 'e' or p.units[p.pos] == 'E')) {
-            p.pos += 1;
-            if (p.pos < p.units.len and (p.units[p.pos] == '+' or p.units[p.pos] == '-')) p.pos += 1;
-            if (p.pos >= p.units.len or !isDigit(p.units[p.pos])) {
-                return p.syntaxError("Invalid number in JSON");
-            }
-            while (p.pos < p.units.len and isDigit(p.units[p.pos])) p.pos += 1;
-        }
+        try p.scanNumber();
 
         const slice = p.units[start..p.pos];
         var stack_buf: [128]u8 = undefined;
@@ -526,10 +776,12 @@ fn stringifyWithOptions(
     property_list: ?[]const *const heap_mod.String,
     gap: []const u16,
 ) Error!?Value {
+    const r = try builtins.realm(rt);
     const to_json_atom = try rt.heap.internAscii("toJSON");
     var s: Stringifier = .{
         .rt = rt,
         .to_json_atom = to_json_atom,
+        .raw_json_objects = r.raw_json_objects,
         .replacer_fn = replacer_fn,
         .property_list = property_list,
         .gap = gap,
@@ -540,7 +792,6 @@ fn stringifyWithOptions(
     try rt.addRoots(.{ .ctx = &s, .mark = Stringifier.mark });
     defer rt.removeRoots(&s);
 
-    const r = try builtins.realm(rt);
     const holder = try rt.heap.newObject(r.object_prototype);
     const empty_str = try rt.heap.internAscii("");
     const empty_key: Value = Value.fromString(empty_str);
@@ -564,6 +815,7 @@ const Stringifier = struct {
 
     rt: *Runtime,
     to_json_atom: *heap_mod.String,
+    raw_json_objects: *const Object,
     replacer_fn: ?Value = null,
     property_list: ?[]const *const heap_mod.String = null,
     gap: []const u16 = &.{},
@@ -607,6 +859,11 @@ const Stringifier = struct {
         if (s.out.items.len + text.len > s.rt.limits.max_string_length) return s.rt.limit(.string_length);
         try s.out.ensureUnusedCapacity(s.rt.gpa, text.len);
         for (text) |c| s.out.appendAssumeCapacity(c);
+    }
+
+    fn writeUnits(s: *Stringifier, units: []const u16) Error!void {
+        if (s.out.items.len + units.len > s.rt.limits.max_string_length) return s.rt.limit(.string_length);
+        try s.out.appendSlice(s.rt.gpa, units);
     }
 
     fn writeValue(s: *Stringifier, holder_val: Value, v_in: Value, key_val: Value) Error!bool {
@@ -668,6 +925,10 @@ const Stringifier = struct {
                 return true;
             },
             .object => |o| {
+                if (heap_mod.Heap.weakMapGet(s.raw_json_objects, .{ .obj = &o.obj })) |raw_val| {
+                    try s.writeUnits(raw_val.asString().units);
+                    return true;
+                }
                 if (try builtins.isArray(s.rt, Value.fromObject(o))) {
                     if (o.kind == .array) {
                         try s.writeArray(o);

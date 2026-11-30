@@ -210,6 +210,7 @@ pub const Realm = struct {
     prototype_name: ?*heap_mod.String = null,
     math: *Object,
     json: *Object,
+    raw_json_objects: *Object,
     console: *Object,
     console_counts: *Object,
     console_timers: *Object,
@@ -224,7 +225,7 @@ pub const Realm = struct {
     views: ?ViewsRealm = null,
 
     /// For GC roots (M8) and tests.
-    pub fn objects(r: *const Realm) [76]*Object {
+    pub fn objects(r: *const Realm) [77]*Object {
         return .{
             r.object_prototype,
             r.array_prototype,
@@ -292,6 +293,7 @@ pub const Realm = struct {
             r.bigint_namespace,
             r.math,
             r.json,
+            r.raw_json_objects,
             r.console,
             r.console_counts,
             r.console_timers,
@@ -449,6 +451,7 @@ pub fn realm(rt: *Runtime) Error!*const Realm {
         .sym_is_concat_spreadable = try h.newSymbol(try h.ascii("Symbol.isConcatSpreadable"), false),
         .math = try common.builtin(h, object_prototype, .math),
         .json = try common.builtin(h, object_prototype, .json),
+        .raw_json_objects = try h.newWeakMap(null),
         .console = try common.builtin(h, object_prototype, .console),
         .console_counts = try h.newMap(null),
         .console_timers = try h.newMap(null),
@@ -470,6 +473,8 @@ pub fn realm(rt: *Runtime) Error!*const Realm {
     try iterator.register(rt, &r);
     try common.method(rt, r.json, "parse", &json.parse_native);
     try common.method(rt, r.json, "stringify", &json.stringify_native);
+    try common.method(rt, r.json, "rawJSON", &json.raw_json_native);
+    try common.method(rt, r.json, "isRawJSON", &json.is_raw_json_native);
     try common.defineToStringTag(rt, r.json, r.sym_to_string_tag, "JSON");
     try console.register(rt, &r);
     try function_error.register(rt, &r);

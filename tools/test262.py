@@ -71,9 +71,7 @@ DEFAULT_SKIP_FEATURES = {
     "iterator-chunking",
     "iterator-includes",
     "await-dictionary",
-    "Iterator.prototype.join",
     "joint-iteration",
-    "iterator-sequencing",
 }
 
 FRONTMATTER_RE = re.compile(r"/\*---\s*\n(.*?)\n---\*/", re.DOTALL)

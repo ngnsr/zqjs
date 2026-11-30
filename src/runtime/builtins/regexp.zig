@@ -330,7 +330,7 @@ pub fn advanceStringIndex(units: []const u16, idx: usize, is_unicode: bool) usiz
 
 pub fn buildMatchGroupsObject(
     rt: *Runtime,
-    named_groups: []const regex.NamedGroup,
+    prog: *const regex.Program,
     s_units: []const u16,
     captures: []const ?regex.Range,
 ) Error!*Object {
@@ -340,9 +340,9 @@ pub fn buildMatchGroupsObject(
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    for (named_groups) |ng| {
+    for (prog.named_groups) |ng| {
         const key_atom = try rt.heap.intern(ng.name);
-        const val: Value = if (captures[ng.capture_index]) |rng| blk: {
+        const val: Value = if (prog.resolveNamedCapture(ng, captures)) |rng| blk: {
             const sub = try rt.heap.newString(&.{.{ .utf16 = s_units[rng.start..rng.end] }});
             root_buf[1] = Value.fromString(sub);
             break :blk root_buf[1];
@@ -368,7 +368,7 @@ fn makeIndexPair(rt: *Runtime, r: *const builtins.Realm, rng: regex.Range) Error
 fn buildMatchIndicesArray(
     rt: *Runtime,
     r: *const builtins.Realm,
-    named_groups: []const regex.NamedGroup,
+    prog: *const regex.Program,
     captures: []const ?regex.Range,
 ) Error!*Object {
     const indices_arr = try rt.heap.newArray(r.array_prototype);
@@ -387,12 +387,12 @@ fn buildMatchIndicesArray(
         }
     }
 
-    if (named_groups.len > 0) {
+    if (prog.named_groups.len > 0) {
         const idx_groups = try rt.heap.newObject(null);
         root_buf[2] = Value.fromObject(idx_groups);
-        for (named_groups) |ng| {
+        for (prog.named_groups) |ng| {
             const key_atom = try rt.heap.intern(ng.name);
-            const val: Value = if (captures[ng.capture_index]) |rng| blk: {
+            const val: Value = if (prog.resolveNamedCapture(ng, captures)) |rng| blk: {
                 root_buf[1] = try makeIndexPair(rt, r, rng);
                 break :blk root_buf[1];
             } else .undefined;
@@ -441,7 +441,7 @@ fn regexpExecImpl(rt: *Runtime, rx_obj: *Object, s: *const heap_mod.String) Erro
     try object.define(rt, arr, try object.named(rt, "input"), Value.fromString(s));
 
     const groups_val: Value = if (prog.named_groups.len > 0) blk: {
-        const g = try buildMatchGroupsObject(rt, prog.named_groups, s.units, captures);
+        const g = try buildMatchGroupsObject(rt, prog, s.units, captures);
         root_buf[3] = Value.fromObject(g);
         break :blk root_buf[3];
     } else .undefined;
@@ -449,7 +449,7 @@ fn regexpExecImpl(rt: *Runtime, rx_obj: *Object, s: *const heap_mod.String) Erro
     root_buf[3] = .undefined;
 
     if (prog.flags.has_indices) {
-        const indices_arr = try buildMatchIndicesArray(rt, r, prog.named_groups, captures);
+        const indices_arr = try buildMatchIndicesArray(rt, r, prog, captures);
         root_buf[3] = Value.fromObject(indices_arr);
         try object.define(rt, arr, try object.named(rt, "indices"), root_buf[3]);
         root_buf[3] = .undefined;
@@ -915,7 +915,7 @@ fn expandRegExpReplacementFast(
     out: *std.ArrayList(u16),
     s_units: []const u16,
     captures: []const ?regex.Range,
-    named_groups: []const regex.NamedGroup,
+    prog: *const regex.Program,
     repl_units: []const u16,
 ) Error!void {
     const full = captures[0].?;
@@ -954,15 +954,12 @@ fn expandRegExpReplacementFast(
                     continue;
                 },
                 '<' => {
-                    if (named_groups.len > 0) {
+                    if (prog.named_groups.len > 0) {
                         if (std.mem.indexOfScalarPos(u16, repl_units, i + 2, '>')) |close_idx| {
                             const gname = repl_units[i + 2 .. close_idx];
-                            for (named_groups) |ng| {
-                                if (std.mem.eql(u16, ng.name, gname)) {
-                                    if (captures[ng.capture_index]) |rng| {
-                                        try common.appendUnits(rt, out, s_units[rng.start..rng.end]);
-                                    }
-                                    break;
+                            if (prog.findNamedGroupIndex(gname)) |ng_idx| {
+                                if (prog.resolveNamedCapture(prog.named_groups[ng_idx], captures)) |rng| {
+                                    try common.appendUnits(rt, out, s_units[rng.start..rng.end]);
                                 }
                             }
                             i = close_idx + 1;
@@ -1057,7 +1054,7 @@ fn regexpSymReplaceFast(
             }
             const full = captures[0].?;
             try common.appendUnits(rt, &out, s.units[next_src_pos..full.start]);
-            try expandRegExpReplacementFast(rt, &out, s.units, captures, prog.named_groups, repl_units);
+            try expandRegExpReplacementFast(rt, &out, s.units, captures, prog, repl_units);
             next_src_pos = full.end;
             if (!is_global) {
                 if (is_sticky) rt.heap.storeRegExpLastIndex(rx_obj, Value.fromNumber(@floatFromInt(full.end)));
@@ -1138,7 +1135,7 @@ fn regexpSymReplaceFast(
         cb_args[cap_len] = Value.fromNumber(@floatFromInt(full.start));
         cb_args[cap_len + 1] = s_val;
         if (has_named) {
-            cb_args[cap_len + 2] = Value.fromObject(try buildMatchGroupsObject(rt, named_groups, s.units, m_caps));
+            cb_args[cap_len + 2] = Value.fromObject(try buildMatchGroupsObject(rt, prog, s.units, m_caps));
         }
         const call_res = try rt.callCallable(repl_arg, .undefined, cb_args);
         scratch_root.* = call_res;

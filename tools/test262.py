@@ -67,7 +67,6 @@ DEFAULT_SKIP_FEATURES = {
     "resizable-arraybuffer",
     "immutable-arraybuffer",
     "regexp-modifiers",
-    "regexp-duplicate-named-groups",
     "import-defer",
     "iterator-chunking",
     "iterator-includes",

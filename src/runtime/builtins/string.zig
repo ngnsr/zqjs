@@ -894,7 +894,7 @@ fn expandRegExpReplacement(
     out: *std.ArrayList(u16),
     s_units: []const u16,
     captures: []const ?regex.Range,
-    named_groups: []const regex.NamedGroup,
+    prog: *const regex.Program,
     repl_units: []const u16,
 ) Error!void {
     const full = captures[0].?;
@@ -925,15 +925,12 @@ fn expandRegExpReplacement(
                     continue;
                 },
                 '<' => {
-                    if (named_groups.len > 0) {
+                    if (prog.named_groups.len > 0) {
                         if (std.mem.indexOfScalarPos(u16, repl_units, i + 2, '>')) |close_idx| {
                             const gname = repl_units[i + 2 .. close_idx];
-                            for (named_groups) |ng| {
-                                if (std.mem.eql(u16, ng.name, gname)) {
-                                    if (captures[ng.capture_index]) |rng| {
-                                        try common.appendUnits(rt, out, s_units[rng.start..rng.end]);
-                                    }
-                                    break;
+                            if (prog.findNamedGroupIndex(gname)) |ng_idx| {
+                                if (prog.resolveNamedCapture(prog.named_groups[ng_idx], captures)) |rng| {
+                                    try common.appendUnits(rt, out, s_units[rng.start..rng.end]);
                                 }
                             }
                             i = close_idx + 1;
@@ -985,8 +982,9 @@ fn stringReplaceRegExp(
         break :blk rs;
     } else null;
 
-    const named_groups = rx_obj.kind.regexp.program.named_groups;
-    const is_unicode = rx_obj.kind.regexp.program.flags.isUnicodeMode();
+    const prog = &rx_obj.kind.regexp.program;
+    const named_groups = prog.named_groups;
+    const is_unicode = prog.flags.isUnicodeMode();
     const is_global = rx_obj.kind.regexp.global;
     if (is_global) {
         rt.heap.storeRegExpLastIndex(rx_obj, Value.fromNumber(0));
@@ -1047,7 +1045,7 @@ fn stringReplaceRegExp(
             cb_args[cap_len] = Value.fromNumber(@floatFromInt(full.start));
             cb_args[cap_len + 1] = this;
             if (has_named) {
-                cb_args[cap_len + 2] = Value.fromObject(try regexp.buildMatchGroupsObject(rt, named_groups, s.units, caps));
+                cb_args[cap_len + 2] = Value.fromObject(try regexp.buildMatchGroupsObject(rt, prog, s.units, caps));
             }
             const res = try rt.callCallable(repl_arg, .undefined, cb_args);
             root_buf[4] = res;
@@ -1055,7 +1053,7 @@ fn stringReplaceRegExp(
             root_buf[4] = Value.fromString(rs);
             try common.appendUnits(rt, &out, rs.units);
         } else {
-            try expandRegExpReplacement(rt, &out, s.units, caps, named_groups, repl_str.?.units);
+            try expandRegExpReplacement(rt, &out, s.units, caps, prog, repl_str.?.units);
         }
         next_src_pos = full.end;
     }

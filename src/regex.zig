@@ -330,6 +330,8 @@ const Inst = union(enum) {
     class: u32, // index into Program.classes
     backref: u16, // 1..capture_count
     backref_icase: u16, // 1..capture_count with ignore_case
+    named_backref: u16, // index into Program.named_groups (when name has >1 capture)
+    named_backref_icase: u16, // index into Program.named_groups with ignore_case
     save_start: u16, // capture index
     save_end: u16, // capture index
     jump: u32,
@@ -359,7 +361,8 @@ const Inst = union(enum) {
 
 pub const NamedGroup = struct {
     name: []const u16,
-    capture_index: u16,
+    captures_start: u32 = 0,
+    captures_len: u16 = 1,
 };
 
 pub const Program = struct {
@@ -369,6 +372,7 @@ pub const Program = struct {
     class_strings: []u21,
     loops: []LoopInfo,
     named_groups: []NamedGroup = &.{},
+    named_group_captures: []u16 = &.{},
     capture_count: u16,
     loop_count: u16,
     flags: Flags,
@@ -381,6 +385,7 @@ pub const Program = struct {
         gpa.free(self.loops);
         for (self.named_groups) |ng| gpa.free(ng.name);
         gpa.free(self.named_groups);
+        gpa.free(self.named_group_captures);
         self.* = undefined;
     }
 
@@ -390,7 +395,8 @@ pub const Program = struct {
             self.class_nodes.len * @sizeOf(ClassNode) +
             self.class_strings.len * @sizeOf(u21) +
             self.loops.len * @sizeOf(LoopInfo) +
-            self.named_groups.len * @sizeOf(NamedGroup);
+            self.named_groups.len * @sizeOf(NamedGroup) +
+            self.named_group_captures.len * @sizeOf(u16);
         for (self.named_groups) |ng| {
             total += ng.name.len * @sizeOf(u16);
         }
@@ -408,6 +414,8 @@ pub const Program = struct {
         errdefer gpa.free(class_strings);
         const loops = try gpa.dupe(LoopInfo, self.loops);
         errdefer gpa.free(loops);
+        const named_group_captures = try gpa.dupe(u16, self.named_group_captures);
+        errdefer gpa.free(named_group_captures);
         const named_groups = try gpa.alloc(NamedGroup, self.named_groups.len);
         var cloned_names: usize = 0;
         errdefer {
@@ -417,7 +425,8 @@ pub const Program = struct {
         for (self.named_groups, 0..) |ng, idx| {
             named_groups[idx] = .{
                 .name = try gpa.dupe(u16, ng.name),
-                .capture_index = ng.capture_index,
+                .captures_start = ng.captures_start,
+                .captures_len = ng.captures_len,
             };
             cloned_names += 1;
         }
@@ -428,17 +437,34 @@ pub const Program = struct {
             .class_strings = class_strings,
             .loops = loops,
             .named_groups = named_groups,
+            .named_group_captures = named_group_captures,
             .capture_count = self.capture_count,
             .loop_count = self.loop_count,
             .flags = self.flags,
         };
     }
 
-    pub fn findNamedGroup(self: *const Program, name: []const u16) ?u16 {
-        for (self.named_groups) |ng| {
-            if (std.mem.eql(u16, ng.name, name)) return ng.capture_index;
+    pub fn namedGroupCaptures(self: *const Program, ng: NamedGroup) []const u16 {
+        return self.named_group_captures[ng.captures_start..][0..ng.captures_len];
+    }
+
+    pub fn resolveNamedCapture(self: *const Program, ng: NamedGroup, captures: []const ?Range) ?Range {
+        for (self.namedGroupCaptures(ng)) |cap_idx| {
+            if (captures[cap_idx]) |rng| return rng;
         }
         return null;
+    }
+
+    pub fn findNamedGroupIndex(self: *const Program, name: []const u16) ?u16 {
+        for (self.named_groups, 0..) |ng, idx| {
+            if (std.mem.eql(u16, ng.name, name)) return @intCast(idx);
+        }
+        return null;
+    }
+
+    pub fn findNamedGroup(self: *const Program, name: []const u16) ?u16 {
+        const idx = self.findNamedGroupIndex(name) orelse return null;
+        return self.named_group_captures[self.named_groups[idx].captures_start];
     }
 };
 
@@ -623,6 +649,7 @@ const Compiler = struct {
     loops: std.ArrayList(LoopInfo) = .empty,
     groups: std.ArrayList(GroupFrame) = .empty,
     named_groups: std.ArrayList(NamedGroup) = .empty,
+    named_group_captures: std.ArrayList(u16) = .empty,
 
     /// Top-level current alternative start PC and end-of-branch `jump` fixups.
     top_branch_start_pc: u32 = 0,
@@ -640,6 +667,7 @@ const Compiler = struct {
         self.loops.deinit(self.gpa);
         for (self.named_groups.items) |ng| self.gpa.free(ng.name);
         self.named_groups.deinit(self.gpa);
+        self.named_group_captures.deinit(self.gpa);
     }
 
     fn failAnnexB(self: *Compiler, msg: []const u8) CompileError {
@@ -779,9 +807,9 @@ const Compiler = struct {
         return self.emit(inst);
     }
 
-    fn findNamedGroup(self: *const Compiler, name: []const u16) ?u16 {
-        for (self.named_groups.items) |ng| {
-            if (std.mem.eql(u16, ng.name, name)) return ng.capture_index;
+    fn findNamedGroupIndex(self: *const Compiler, name: []const u16) ?u16 {
+        for (self.named_groups.items, 0..) |ng, idx| {
+            if (std.mem.eql(u16, ng.name, name)) return @intCast(idx);
         }
         return null;
     }
@@ -874,10 +902,44 @@ const Compiler = struct {
 
     /// Pre-pass to count capturing groups and register named groups so `\N` and `\k<name>`
     /// (including forward references) can be validated before emitting instructions.
+    /// Per ES2025, duplicate capture group names are permitted across distinct alternatives
+    /// of a disjunction, but rejected within the same sequential alternative or nested inside
+    /// a group with the same name.
     fn countCapturesPrepass(self: *Compiler) CompileError!u16 {
+        const PendingNamedGroup = struct {
+            name: []const u16,
+            captures: std.ArrayList(u16) = .empty,
+        };
+        const NameScope = struct {
+            own_name_id: ?u16 = null,
+            alt_names: std.ArrayList(u16) = .empty,
+            disj_names: std.ArrayList(u16) = .empty,
+
+            fn deinit(s: *@This(), gpa: Allocator) void {
+                s.alt_names.deinit(gpa);
+                s.disj_names.deinit(gpa);
+            }
+        };
+
+        var pending: std.ArrayList(PendingNamedGroup) = .empty;
+        defer {
+            for (pending.items) |*entry| {
+                if (entry.name.len > 0) self.gpa.free(entry.name);
+                entry.captures.deinit(self.gpa);
+            }
+            pending.deinit(self.gpa);
+        }
+
+        var scopes: std.ArrayList(NameScope) = .empty;
+        defer {
+            for (scopes.items) |*s| s.deinit(self.gpa);
+            scopes.deinit(self.gpa);
+        }
+        try scopes.append(self.gpa, .{});
+
         var count: u32 = 0;
         var i: usize = 0;
-        var in_class = false;
+        var class_depth: usize = 0;
         while (i < self.pattern.len) {
             const c = self.pattern[i];
             if (c == '\\') {
@@ -885,17 +947,62 @@ const Compiler = struct {
                 if (i < self.pattern.len) i += 1;
                 continue;
             }
-            if (in_class) {
-                if (c == ']') in_class = false;
+            if (class_depth > 0) {
+                if (self.flags.unicode_sets and c == '[') {
+                    class_depth += 1;
+                } else if (c == ']') {
+                    class_depth -= 1;
+                }
                 i += 1;
                 continue;
             }
             if (c == '[') {
-                in_class = true;
+                class_depth = 1;
+                i += 1;
+                continue;
+            }
+            if (c == '|') {
+                const top = &scopes.items[scopes.items.len - 1];
+                for (top.alt_names.items) |id| {
+                    if (std.mem.indexOfScalar(u16, top.disj_names.items, id) == null) {
+                        try top.disj_names.append(self.gpa, id);
+                    }
+                }
+                top.alt_names.clearRetainingCapacity();
+                i += 1;
+                continue;
+            }
+            if (c == ')') {
+                if (scopes.items.len <= 1) {
+                    return self.failSyntax("unmatched ')'");
+                }
+                var child = scopes.pop().?;
+                defer child.deinit(self.gpa);
+                for (child.alt_names.items) |id| {
+                    if (std.mem.indexOfScalar(u16, child.disj_names.items, id) == null) {
+                        try child.disj_names.append(self.gpa, id);
+                    }
+                }
+                if (child.own_name_id) |own_id| {
+                    if (std.mem.indexOfScalar(u16, child.disj_names.items, own_id) != null) {
+                        return self.failSyntax("duplicate capture group name");
+                    }
+                    try child.disj_names.append(self.gpa, own_id);
+                }
+                const parent = &scopes.items[scopes.items.len - 1];
+                for (child.disj_names.items) |id| {
+                    if (std.mem.indexOfScalar(u16, parent.alt_names.items, id) != null) {
+                        return self.failSyntax("duplicate capture group name");
+                    }
+                    try parent.alt_names.append(self.gpa, id);
+                }
                 i += 1;
                 continue;
             }
             if (c == '(') {
+                if (scopes.items.len - 1 >= self.max_depth) {
+                    return self.failDepth("regex nesting exceeds max_depth");
+                }
                 if (i + 1 < self.pattern.len and self.pattern[i + 1] == '?') {
                     if (i + 2 < self.pattern.len and self.pattern[i + 2] == '<') {
                         if (i + 3 >= self.pattern.len) {
@@ -905,24 +1012,63 @@ const Compiler = struct {
                             count += 1;
                             if (count > max_captures) return self.failComplex("too many capturing groups");
                             const parsed = try self.parseGroupNameAt(i + 3);
-                            errdefer self.gpa.free(parsed.name);
-                            if (self.findNamedGroup(parsed.name) != null) {
+                            var owned_name = true;
+                            errdefer if (owned_name) self.gpa.free(parsed.name);
+
+                            var name_id: ?u16 = null;
+                            for (pending.items, 0..) |*entry, idx| {
+                                if (std.mem.eql(u16, entry.name, parsed.name)) {
+                                    name_id = @intCast(idx);
+                                    break;
+                                }
+                            }
+                            const resolved_id: u16 = if (name_id) |existing_id| blk: {
+                                self.gpa.free(parsed.name);
+                                owned_name = false;
+                                try pending.items[existing_id].captures.append(self.gpa, @intCast(count));
+                                break :blk existing_id;
+                            } else blk: {
+                                const new_id: u16 = @intCast(pending.items.len);
+                                try pending.append(self.gpa, .{ .name = parsed.name });
+                                owned_name = false;
+                                try pending.items[new_id].captures.append(self.gpa, @intCast(count));
+                                break :blk new_id;
+                            };
+
+                            const cur_scope = &scopes.items[scopes.items.len - 1];
+                            if (std.mem.indexOfScalar(u16, cur_scope.alt_names.items, resolved_id) != null) {
                                 return self.failSyntax("duplicate capture group name");
                             }
-                            try self.named_groups.append(self.gpa, .{
-                                .name = parsed.name,
-                                .capture_index = @intCast(count),
-                            });
+                            try scopes.append(self.gpa, .{ .own_name_id = resolved_id });
                             i = parsed.next_pos;
                             continue;
                         }
+                        try scopes.append(self.gpa, .{});
+                        i += 4;
+                        continue;
                     }
+                    try scopes.append(self.gpa, .{});
+                    i += 2;
+                    continue;
                 } else {
                     count += 1;
                     if (count > max_captures) return self.failComplex("too many capturing groups");
+                    try scopes.append(self.gpa, .{});
                 }
             }
             i += 1;
+        }
+
+        for (pending.items) |*entry| {
+            const cap_start: u32 = @intCast(self.named_group_captures.items.len);
+            try self.named_group_captures.appendSlice(self.gpa, entry.captures.items);
+            const name = entry.name;
+            try self.named_groups.append(self.gpa, .{
+                .name = name,
+                .captures_start = cap_start,
+                .captures_len = @intCast(entry.captures.items.len),
+            });
+            entry.name = &.{};
         }
         return @intCast(count);
     }
@@ -1710,13 +1856,20 @@ const Compiler = struct {
                 const parsed = try self.parseGroupNameAt(self.pos);
                 defer self.gpa.free(parsed.name);
                 self.pos = parsed.next_pos;
-                const cap_idx = self.findNamedGroup(parsed.name) orelse {
+                const ng_idx = self.findNamedGroupIndex(parsed.name) orelse {
                     return self.failSyntax("unknown named capture group");
                 };
-                const inst: Inst = if (self.flags.ignore_case)
-                    .{ .backref_icase = cap_idx }
+                const ng = self.named_groups.items[ng_idx];
+                const inst: Inst = if (ng.captures_len == 1) blk: {
+                    const cap_idx = self.named_group_captures.items[ng.captures_start];
+                    break :blk if (self.flags.ignore_case)
+                        .{ .backref_icase = cap_idx }
+                    else
+                        .{ .backref = cap_idx };
+                } else if (self.flags.ignore_case)
+                    .{ .named_backref_icase = ng_idx }
                 else
-                    .{ .backref = cap_idx };
+                    .{ .named_backref = ng_idx };
                 const start_pc = try self.emitAtomInst(inst);
                 self.last_atom = .{
                     .start_pc = start_pc,
@@ -2154,6 +2307,11 @@ const Compiler = struct {
         const loops = try self.loops.toOwnedSlice(self.gpa);
         errdefer self.gpa.free(loops);
         const named_groups = try self.named_groups.toOwnedSlice(self.gpa);
+        errdefer {
+            for (named_groups) |ng| self.gpa.free(ng.name);
+            self.gpa.free(named_groups);
+        }
+        const named_group_captures = try self.named_group_captures.toOwnedSlice(self.gpa);
 
         return .{
             .insts = insts,
@@ -2162,6 +2320,7 @@ const Compiler = struct {
             .class_strings = class_strings,
             .loops = loops,
             .named_groups = named_groups,
+            .named_group_captures = named_group_captures,
             .capture_count = self.total_captures,
             .loop_count = @intCast(loops.len),
             .flags = self.flags,
@@ -2633,6 +2792,17 @@ const Matcher = struct {
         }
     }
 
+    fn matchNamedBackref(self: *const Matcher, ng_idx: u16, icase: bool, idx: u32) ?u32 {
+        const ng = self.p.named_groups[ng_idx];
+        for (self.p.namedGroupCaptures(ng)) |cap_idx| {
+            const slot = (@as(usize, cap_idx) - 1) * 2;
+            if (self.caps[slot] != unset_pos and self.caps[slot + 1] != unset_pos) {
+                return self.matchBackref(cap_idx, icase, idx);
+            }
+        }
+        return idx;
+    }
+
     fn runAt(self: *Matcher, start_idx: u32) ExecError!?u32 {
         @memset(self.caps, unset_pos);
         @memset(self.loops, .{});
@@ -2808,6 +2978,22 @@ const Matcher = struct {
                 },
                 .backref_icase => |cap_num| blk: {
                     if (self.matchBackref(cap_num, true, idx)) |next_idx| {
+                        idx = next_idx;
+                        pc += 1;
+                        break :blk true;
+                    }
+                    break :blk false;
+                },
+                .named_backref => |ng_idx| blk: {
+                    if (self.matchNamedBackref(ng_idx, false, idx)) |next_idx| {
+                        idx = next_idx;
+                        pc += 1;
+                        break :blk true;
+                    }
+                    break :blk false;
+                },
+                .named_backref_icase => |ng_idx| blk: {
+                    if (self.matchNamedBackref(ng_idx, true, idx)) |next_idx| {
                         idx = next_idx;
                         pc += 1;
                         break :blk true;

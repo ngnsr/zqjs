@@ -481,6 +481,105 @@ test "Named capturing groups and \\k<name> backreferences" {
     try expectUnsupported("[\\k<foo>]", .{}, "regex_annex_b");
 }
 
+test "ES2025 duplicate named capturing groups" {
+    const gpa = testing.allocator;
+
+    // Distinct disjunction alternatives allow duplicate names
+    {
+        const caps = (try runRegex("(?<x>a)|(?<x>b)", .{}, "a", 0)).?;
+        defer gpa.free(caps);
+        try testing.expectEqual(regex.Range{ .start = 0, .end = 1 }, caps[0].?);
+        try testing.expectEqual(regex.Range{ .start = 0, .end = 1 }, caps[1].?);
+        try testing.expectEqual(@as(?regex.Range, null), caps[2]);
+    }
+    {
+        const caps = (try runRegex("(?<x>a)|(?<x>b)", .{}, "b", 0)).?;
+        defer gpa.free(caps);
+        try testing.expectEqual(regex.Range{ .start = 0, .end = 1 }, caps[0].?);
+        try testing.expectEqual(@as(?regex.Range, null), caps[1]);
+        try testing.expectEqual(regex.Range{ .start = 0, .end = 1 }, caps[2].?);
+    }
+
+    // Backreferences \k<name> resolve to whichever branch participated
+    {
+        const caps = (try runRegex("(?:(?<x>a)|(?<x>b))\\k<x>", .{}, "aa", 0)).?;
+        defer gpa.free(caps);
+        try testing.expectEqual(regex.Range{ .start = 0, .end = 2 }, caps[0].?);
+        try testing.expectEqual(regex.Range{ .start = 0, .end = 1 }, caps[1].?);
+        try testing.expectEqual(@as(?regex.Range, null), caps[2]);
+    }
+    {
+        const caps = (try runRegex("(?:(?<x>a)|(?<x>b))\\k<x>", .{}, "bb", 0)).?;
+        defer gpa.free(caps);
+        try testing.expectEqual(regex.Range{ .start = 0, .end = 2 }, caps[0].?);
+        try testing.expectEqual(@as(?regex.Range, null), caps[1]);
+        try testing.expectEqual(regex.Range{ .start = 0, .end = 1 }, caps[2].?);
+    }
+    {
+        const caps = try runRegex("(?:(?<x>a)|(?<x>b))\\k<x>", .{}, "ab", 0);
+        try testing.expect(caps == null);
+    }
+    // Case-insensitive duplicate named backreference
+    {
+        const caps = (try runRegex("(?:(?<x>a)|(?<x>b))\\k<x>", .{ .ignore_case = true }, "bB", 0)).?;
+        defer gpa.free(caps);
+        try testing.expectEqual(regex.Range{ .start = 0, .end = 2 }, caps[0].?);
+        try testing.expectEqual(@as(?regex.Range, null), caps[1]);
+        try testing.expectEqual(regex.Range{ .start = 0, .end = 1 }, caps[2].?);
+    }
+    // Quantified disjunction clears prior alternative's capture before next iteration
+    {
+        const caps = (try runRegex("(?:(?<x>a)|(?<x>b))+\\k<x>", .{}, "abb", 0)).?;
+        defer gpa.free(caps);
+        try testing.expectEqual(regex.Range{ .start = 0, .end = 3 }, caps[0].?);
+        try testing.expectEqual(@as(?regex.Range, null), caps[1]);
+        try testing.expectEqual(regex.Range{ .start = 1, .end = 2 }, caps[2].?);
+    }
+    {
+        const caps = try runRegex("^(?:(?<x>a)|(?<x>b))+\\k<x>$", .{}, "aba", 0);
+        try testing.expect(caps == null);
+    }
+    // Lookbehind with duplicate named backreference
+    {
+        const caps = (try runRegex("(?<=\\k<x>(?:(?<x>a)|(?<x>b)))c", .{}, "bbc", 0)).?;
+        defer gpa.free(caps);
+        try testing.expectEqual(regex.Range{ .start = 2, .end = 3 }, caps[0].?);
+        try testing.expectEqual(@as(?regex.Range, null), caps[1]);
+        try testing.expectEqual(regex.Range{ .start = 1, .end = 2 }, caps[2].?);
+    }
+
+    // Deduplicated named_groups + clone + ownedBytes + resolveNamedCapture
+    {
+        const pat16 = try std.unicode.utf8ToUtf16LeAlloc(gpa, "(?<x>a)|(?<y>b)|(?<x>c)");
+        defer gpa.free(pat16);
+        var diag: regex.Diagnostic = .{};
+        var prog = try regex.compile(gpa, pat16, .{}, &diag);
+        defer prog.deinit(gpa);
+
+        try testing.expectEqual(@as(u16, 3), prog.capture_count);
+        try testing.expectEqual(@as(usize, 2), prog.named_groups.len);
+        const x16 = [_]u16{'x'};
+        const x_idx = prog.findNamedGroupIndex(&x16).?;
+        try testing.expectEqualSlices(u16, &.{ 1, 3 }, prog.namedGroupCaptures(prog.named_groups[x_idx]));
+
+        var cloned = try prog.clone(gpa);
+        defer cloned.deinit(gpa);
+        try testing.expectEqual(prog.ownedBytes(), cloned.ownedBytes());
+        try testing.expectEqualSlices(u16, &.{ 1, 3 }, cloned.namedGroupCaptures(cloned.named_groups[x_idx]));
+    }
+
+    // Invalid duplicate names in same sequential path or nested inside same name
+    try expectSyntaxError("(?<x>a)(?<x>b)");
+    try expectSyntaxError("(?<x>(?<x>a))");
+    try expectSyntaxError("(?<x>(?<x>a)|b)");
+    try expectSyntaxError("(?:(?<x>a)|b)(?:c|(?<x>d))");
+    try expectSyntaxError("(?<x>a)(?:b|(?<x>c))");
+    try expectSyntaxError("(?=(?<x>a))(?<x>b)");
+    try expectSyntaxError("(?!(?<x>a))(?<x>b)");
+    try expectSyntaxError("(?<=(?<x>a))(?<x>b)");
+    try expectSyntaxError("(?<\\u0078>a)(?<x>b)");
+}
+
 test "Lookbehind assertions (?<=...) and (?<!...)" {
     const gpa = testing.allocator;
     // Basic positive & negative lookbehind

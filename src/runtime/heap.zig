@@ -45,6 +45,7 @@ const Value = @import("value.zig").Value;
 const Native = @import("value.zig").Native;
 const Builtin = @import("builtin_names.zig").Builtin;
 const regex = @import("../regex.zig");
+const alloc_profile = @import("alloc_profile.zig");
 
 pub const Error = error{ LimitExceeded, OutOfMemory };
 
@@ -1298,6 +1299,8 @@ pub const Heap = struct {
         // Sweep the young: survivors are promoted (relinked, never moved). In a minor
         // collection an unmarked atom is promoted too, not freed: the table still holds
         // it. Promotion is not marking: a string has no children, so it keeps nothing else.
+        var young_survived: u64 = 0;
+        var young_swept: u64 = 0;
         var it = h.young;
         h.young = null;
         while (it) |obj| {
@@ -1308,11 +1311,14 @@ pub const Heap = struct {
                 obj.next = h.old;
                 h.old = obj;
                 h.stats.marked += 1;
+                if (alloc_profile.enabled) young_survived += 1;
             } else {
                 if (gc_stress) h.entomb(obj) else h.destroy(obj);
                 h.stats.swept += 1;
+                if (alloc_profile.enabled) young_swept += 1;
             }
         }
+        if (alloc_profile.enabled) alloc_profile.recordGc(major, young_survived, young_swept);
         if (major) {
             h.adaptGrowth(bytes_before, h.bytes);
             h.next_major = h.schedule(h.bytes);
@@ -1688,7 +1694,7 @@ pub const Heap = struct {
 
     // ---- objects (M7)
 
-    pub fn newObject(h: *Heap, proto: ?*Object) Error!*Object {
+    inline fn newObjectRaw(h: *Heap, proto: ?*Object) Error!*Object {
         const charge = try h.reserve(@sizeOf(Object), 0, 1);
         errdefer h.bytes -= charge;
         const o = try h.allocObject();
@@ -1697,24 +1703,36 @@ pub const Heap = struct {
         return o;
     }
 
+    pub fn newObject(h: *Heap, proto: ?*Object) Error!*Object {
+        const o = try h.newObjectRaw(proto);
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.object, @sizeOf(Object) + per_allocation_overhead);
+        return o;
+    }
+
     pub fn newModuleNamespace(h: *Heap, entries: []const ModuleExport) Error!*Object {
         const duped = h.allocator().dupe(ModuleExport, entries) catch |e| return h.failed(e);
         errdefer h.allocator().free(duped);
-        const o = try h.newObject(null);
+        const o = try h.newObjectRaw(null);
         o.extensible = false;
         o.kind = .{ .module_namespace = .{ .entries = duped } };
+        if (alloc_profile.enabled) {
+            const extra = if (entries.len > 0) entries.len * @sizeOf(ModuleExport) + per_allocation_overhead else 0;
+            alloc_profile.recordAlloc(.module_namespace, @sizeOf(Object) + per_allocation_overhead + extra);
+        }
         return o;
     }
 
     pub noinline fn newArray(h: *Heap, proto: ?*Object) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.kind = .{ .array = .empty };
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.array, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
     pub fn newMap(h: *Heap, proto: ?*Object) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.kind = .{ .map = .{} };
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.map, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
@@ -1739,8 +1757,9 @@ pub const Heap = struct {
     }
 
     pub fn newSet(h: *Heap, proto: ?*Object) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.kind = .{ .set = .{} };
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.set, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
@@ -1761,8 +1780,9 @@ pub const Heap = struct {
     }
 
     pub fn newWeakMap(h: *Heap, proto: ?*Object) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.kind = .{ .weak_map = .{} };
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.weak_map, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
@@ -1790,8 +1810,9 @@ pub const Heap = struct {
     }
 
     pub fn newWeakSet(h: *Heap, proto: ?*Object) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.kind = .{ .weak_set = .{} };
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.weak_set, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
@@ -1814,21 +1835,23 @@ pub const Heap = struct {
     }
 
     pub fn newDate(h: *Heap, proto: ?*Object, time_val: f64) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.kind = .{ .date = time_val };
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.date, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
     pub fn newPrimitiveWrapper(h: *Heap, proto: ?*Object, val: Value) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.kind = .{ .primitive_wrapper = val };
         h.barrier(&o.obj, null, val);
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.primitive_wrapper, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
     /// An ES2025 §10.4.4.7 mapped arguments exotic object holding `[[ParameterMap]]` cells.
     pub fn newMappedArguments(h: *Heap, proto: ?*Object, cells: []const ?*Cell) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.ordinary_tag = .arguments;
         if (cells.len > 0) {
             const copy = h.allocator().alloc(?*Cell, cells.len) catch |err| return h.failed(err);
@@ -1837,6 +1860,10 @@ pub const Heap = struct {
             for (copy) |mc| if (mc) |c| h.barrierObj(&o.obj, &c.obj);
         } else {
             o.kind = .{ .mapped_arguments = &.{} };
+        }
+        if (alloc_profile.enabled) {
+            const extra = if (cells.len > 0) cells.len * @sizeOf(?*Cell) + per_allocation_overhead else 0;
+            alloc_profile.recordAlloc(.mapped_arguments, @sizeOf(Object) + per_allocation_overhead + extra);
         }
         return o;
     }
@@ -1851,21 +1878,23 @@ pub const Heap = struct {
     }
 
     pub fn newIterator(h: *Heap, proto: ?*Object, target: Value, kind: IteratorKind) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.kind = .{ .iterator = .{ .target = target, .kind = kind } };
         h.barrier(&o.obj, null, target);
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.iterator, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
     /// A generator object (D67) owning the suspended coroutine `co`; `is_async`: an async
     /// generator (D68), whose coroutine points back at it.
     pub fn newGenerator(h: *Heap, proto: ?*Object, co: *Coroutine, is_async: bool) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.kind = .{ .generator = .{ .co = co, .is_async = is_async } }; // a new object is young: no barrier
         if (is_async) {
             co.generator = o;
             h.barrierObj(&co.obj, &o.obj);
         }
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.generator, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
@@ -1878,31 +1907,34 @@ pub const Heap = struct {
     }
 
     pub fn newCustomIterator(h: *Heap, proto: ?*Object, target: Value, next_method: Value) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.kind = .{ .iterator = .{ .target = target, .next_method = next_method, .kind = .custom } };
         h.barrier(&o.obj, null, target);
         h.barrier(&o.obj, null, next_method);
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.iterator, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
     /// Creates a `for...in` iterator holding `target` and the snapshotted `keys_arr` (D69).
     pub fn newForInIterator(h: *Heap, target: Value, keys_arr: *Object) Error!*Object {
-        const o = try h.newObject(null);
+        const o = try h.newObjectRaw(null);
         const keys_val: Value = Value.fromObject(keys_arr);
         o.kind = .{ .iterator = .{ .target = target, .next_method = keys_val, .kind = .for_in } };
         h.barrier(&o.obj, null, target);
         h.barrier(&o.obj, null, keys_val);
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.iterator, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
     /// Creates a `matchAll` iterator holding the matcher, target string, and global/unicode flags.
     pub fn newMatchAllIterator(h: *Heap, proto: ?*Object, rx_val: Value, str: *const String, is_global: bool, is_unicode: bool) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         const str_val: Value = Value.fromString(str);
         const flags_bits: usize = (@as(usize, @intFromBool(is_global))) | (@as(usize, @intFromBool(is_unicode)) << 1);
         o.kind = .{ .iterator = .{ .target = rx_val, .next_method = str_val, .cursor = flags_bits, .kind = .regexp_match_all } };
         h.barrier(&o.obj, null, rx_val);
         h.barrier(&o.obj, null, str_val);
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.iterator, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
@@ -1912,6 +1944,7 @@ pub const Heap = struct {
         const s = try h.gpa.create(Symbol);
         s.* = .{ .obj = h.newHeader(.symbol), .description = description, .is_global = is_global };
         h.young = &s.obj;
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.symbol, charge);
         return s;
     }
 
@@ -1934,12 +1967,17 @@ pub const Heap = struct {
             .limbs = limbs,
         };
         h.young = &b.obj;
+        if (alloc_profile.enabled) {
+            const extra = if (limbs.len > 0) limbs.len * @sizeOf(u64) + per_allocation_overhead else 0;
+            alloc_profile.recordAlloc(.bigint, charge + extra);
+        }
         return b;
     }
 
     pub fn newPromise(h: *Heap, proto: ?*Object) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.kind = .{ .promise = .{} };
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.promise, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
@@ -1947,8 +1985,12 @@ pub const Heap = struct {
         const data = h.allocator().alloc(u8, byte_len) catch |e| return h.failed(e);
         @memset(data, 0);
         errdefer h.allocator().free(data);
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.kind = .{ .array_buffer = .{ .data = data } };
+        if (alloc_profile.enabled) {
+            const extra = if (byte_len > 0) byte_len + per_allocation_overhead else 0;
+            alloc_profile.recordAlloc(.array_buffer, @sizeOf(Object) + per_allocation_overhead + extra);
+        }
         return o;
     }
 
@@ -1968,7 +2010,7 @@ pub const Heap = struct {
         byte_offset: usize,
         length: usize,
     ) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.kind = .{ .typed_array = .{
             .buffer = buffer,
             .kind = kind,
@@ -1976,6 +2018,7 @@ pub const Heap = struct {
             .length = length,
         } };
         h.barrierObj(&o.obj, &buffer.obj);
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.typed_array, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
@@ -1986,13 +2029,14 @@ pub const Heap = struct {
         byte_offset: usize,
         byte_length: usize,
     ) Error!*Object {
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         o.kind = .{ .data_view = .{
             .buffer = buffer,
             .byte_offset = byte_offset,
             .byte_length = byte_length,
         } };
         h.barrierObj(&o.obj, &buffer.obj);
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.data_view, @sizeOf(Object) + per_allocation_overhead);
         return o;
     }
 
@@ -2006,7 +2050,7 @@ pub const Heap = struct {
     ) Error!*Object {
         const state = h.allocator().create(RegExpState) catch |e| return h.failed(e);
         errdefer h.allocator().destroy(state);
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         state.* = .{
             .program = program,
             .source = source,
@@ -2017,6 +2061,7 @@ pub const Heap = struct {
         o.kind = .{ .regexp = state };
         h.barrier(&o.obj, null, Value.fromString(source));
         h.barrier(&o.obj, null, Value.fromString(flags));
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.regexp, @sizeOf(Object) + @sizeOf(RegExpState) + 2 * per_allocation_overhead);
         return o;
     }
 
@@ -2036,7 +2081,7 @@ pub const Heap = struct {
     ) Error!*Object {
         const state = h.allocator().create(ProxyState) catch |e| return h.failed(e);
         errdefer h.allocator().destroy(state);
-        const o = try h.newObject(proto);
+        const o = try h.newObjectRaw(proto);
         state.* = .{
             .target = target,
             .handler = handler,
@@ -2046,6 +2091,7 @@ pub const Heap = struct {
         o.kind = .{ .proxy = state };
         h.barrier(&o.obj, null, target);
         h.barrier(&o.obj, null, handler);
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.proxy, @sizeOf(Object) + @sizeOf(ProxyState) + 2 * per_allocation_overhead);
         return o;
     }
 
@@ -2108,6 +2154,7 @@ pub const Heap = struct {
         if (sh.extra.len > 0) h.allocator().free(sh.extra);
         o.props = .{ .dict = dict };
         h.bumpDictVersion(o);
+        if (alloc_profile.enabled) alloc_profile.recordShapeToDict();
     }
 
     inline fn bumpDictVersion(h: *Heap, o: *Object) void {
@@ -2144,6 +2191,7 @@ pub const Heap = struct {
                 .key = undefined,
             };
             h.root_shape = root;
+            if (alloc_profile.enabled) alloc_profile.recordAlloc(.shape, @sizeOf(Shape));
         }
         const parent = from orelse h.root_shape.?;
         if (parent.findTransition(key, attrs)) |existing| return existing;
@@ -2165,6 +2213,7 @@ pub const Heap = struct {
         };
         try parent.addTransition(h.gpa, child);
         h.shapes = child;
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.shape, @sizeOf(Shape));
         return child;
     }
 
@@ -2430,9 +2479,11 @@ pub const Heap = struct {
     fn growElements(h: *Heap, arr: *Object, needed: usize) Error!void {
         const elements = elementsOf(arr);
         if (elements.capacity >= needed) return;
+        const old_cap = elements.capacity;
         const capacity = std.ArrayList(Value).growCapacity(needed);
         if (capacity >= card_elements) try h.growCards(arr, capacity);
         elements.ensureTotalCapacityPrecise(h.allocator(), capacity) catch |e| return h.failed(e);
+        if (alloc_profile.enabled) alloc_profile.recordArrayRealloc(old_cap, capacity * @sizeOf(Value));
     }
 
     /// Makes `arr`'s card bitmap cover `capacity` elements. A first bitmap for an array
@@ -2832,6 +2883,7 @@ pub const Heap = struct {
         const c = try h.allocCell();
         c.* = .{ .obj = h.newHeader(.cell), .value = value };
         h.young = &c.obj;
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.cell, charge);
         return c;
     }
 
@@ -2845,6 +2897,7 @@ pub const Heap = struct {
         const c = try h.allocClosure();
         c.* = .{ .obj = h.newHeader(.closure), .impl = .{ .vm = .{ .proto = proto, .captures = captures } } };
         h.young = &c.obj;
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.closure, charge);
         return c;
     }
 
@@ -2854,6 +2907,7 @@ pub const Heap = struct {
         const c = try h.allocClosure();
         c.* = .{ .obj = h.newHeader(.closure), .impl = .{ .tree = .{ .func = func, .env = env } } };
         h.young = &c.obj;
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.closure, charge);
         return c;
     }
 
@@ -2863,6 +2917,7 @@ pub const Heap = struct {
         const c = try h.allocClosure();
         c.* = .{ .obj = h.newHeader(.closure), .impl = .{ .promise_cap = .{ .promise = promise, .is_reject = is_reject } } };
         h.young = &c.obj;
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.closure, charge);
         return c;
     }
 
@@ -2876,6 +2931,7 @@ pub const Heap = struct {
         const c = try h.allocClosure();
         c.* = .{ .obj = h.newHeader(.closure), .impl = .{ .native_closure = .{ .func = func, .env = env, .length = length } } };
         h.young = &c.obj;
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.closure, charge);
         return c;
     }
 
@@ -2903,6 +2959,11 @@ pub const Heap = struct {
         };
         c.* = .{ .obj = h.newHeader(.closure), .impl = .{ .bound = b } };
         h.young = &c.obj;
+        if (alloc_profile.enabled) {
+            const extra = @sizeOf(BoundClosure) + per_allocation_overhead +
+                (if (bound_args.len > 0) bound_args.len * @sizeOf(Value) + per_allocation_overhead else 0);
+            alloc_profile.recordAlloc(.closure, charge + extra);
+        }
         return c;
     }
 
@@ -2917,6 +2978,7 @@ pub const Heap = struct {
         const e = try h.gpa.create(Env);
         e.* = .{ .obj = h.newHeader(.env), .parent = parent, .scope = scope, .values = values };
         h.young = &e.obj;
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.env, charge);
         return e;
     }
 
@@ -2930,6 +2992,7 @@ pub const Heap = struct {
             .vtable = vtable,
         };
         h.young = &co.obj;
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.coroutine, charge);
         return co;
     }
 
@@ -3168,6 +3231,7 @@ pub const Heap = struct {
             };
             s.units = s.inline_buf[0..len];
             h.young = &s.obj;
+            if (alloc_profile.enabled) alloc_profile.recordAlloc(.string, charge);
             return s;
         }
 
@@ -3190,6 +3254,7 @@ pub const Heap = struct {
         s.units = units;
         s.atom = null;
         h.young = &s.obj;
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.string, charge);
         return s;
     }
 

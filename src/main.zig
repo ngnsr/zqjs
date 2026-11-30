@@ -71,6 +71,7 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &stdout.interface;
     const err = &stderr.interface;
     defer err.flush() catch {};
+    defer if (zqjs.alloc_profile.enabled) zqjs.alloc_profile.finish(err);
     defer out.flush() catch {}; // runs first: program output before the error report
 
     var rest = args[1..];

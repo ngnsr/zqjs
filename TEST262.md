@@ -43,23 +43,24 @@ ZQJS includes a parallel [tc39/test262](https://github.com/tc39/test262) conform
 
 ---
 
-## Results (v0.2.0 — `99.45%` Applicable, `92.47%` Executed, `36,932` PASS, `0` Parse / Internal Errors)
+## Results (post-0.2.0 — `99.45%` Applicable, `92.47%` Executed, `36,942` PASS, `0` Parse / Internal Errors)
 
-Measured for v0.2.0 (`7ccb3f7` plus the version bump) against Test262 `4db99ac4`, with a stripped `zig build cli -Doptimize=ReleaseFast -Dstrip=true`, `--engine=vm`, `--mode=nonstrict`:
+Measured on `7c9a619` (v0.2.0 plus `Float16Array` / `Math.sumPrecise`, whose feature tags are no longer skipped) against Test262 `4db99ac4`, with a stripped `zig build cli -Doptimize=ReleaseFast -Dstrip=true`, `--engine=vm`, `--mode=nonstrict`:
 
 | Suite | Collected | Skipped (meta) | Executed | Unsupported | Limit | Applicable | Pass | Fail | Pass / Executed | Pass / Applicable |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `built-ins` | 23,885 | 6,837 | 17,048 | 679 | 29 | 16,340 | **16,170** | 170 | **94.85%** | **98.96%** |
+| `built-ins` | 23,885 | 6,827 | 17,058 | 679 | 29 | 16,350 | **16,180** | 170 | **94.85%** | **98.96%** |
 | `language` | 23,832 | 939 | 22,893 | 2,094 | 1 | 20,798 | **20,762** | 36 | **90.69%** | **99.83%** |
-| **Combined** | **47,717** | **7,776** | **39,941** | **2,773** | **30** | **37,138** | **36,932** | **206** | **92.47%** | **99.45%** |
+| **Combined** | **47,717** | **7,766** | **39,951** | **2,773** | **30** | **37,148** | **36,942** | **206** | **92.47%** | **99.45%** |
 
-- **0 parse failures**, **0 internal errors** (`exit=70` / crashes), and **0 timeouts** across all 39,941 executed tests.
+- **0 parse failures**, **0 internal errors** (`exit=70` / crashes), and **0 timeouts** across all 39,951 executed tests.
 - Of the 206 remaining failures, **173** are the `$262.createRealm` / `$262.evalScript` host-hook stubs, leaving **33 real spec failures** (`22` in `built-ins`, `11` in `language`).
-- Since M69 (`36,062` PASS, `248` FAIL / `75` real, `3,380` Unsupported): **+870** passes, mostly tests that used to stop at `Unsupported(...)` and now run (`3,380 → 2,773` Unsupported), and real failures down from `75` to `33`.
+- Since v0.2.0 (`36,932` PASS): **+10** passes, the new `Math.sumPrecise` tests (`Math` is now 327/327). With the runner's `Float16Array = undefined` shim gone, the harness's `testWithTypedArrayConstructors` also covers `Float16Array` in every existing `TypedArray` test, with no new failures.
+- Since M69 (`36,062` PASS, `248` FAIL / `75` real, `3,380` Unsupported): **+880** passes, mostly tests that used to stop at `Unsupported(...)` and now run (`3,380 → 2,773` Unsupported), and real failures down from `75` to `33`.
 
 ### Built-ins Breakdown (Applicable Tests)
 
-- **100.0% (26 suites):** `ArrayIteratorPrototype` (27/27), `AsyncFromSyncIteratorPrototype` (38/38), `AsyncFunction` (5/5), `AsyncGeneratorPrototype` (48/48), `AsyncIteratorPrototype` (4/4), `decodeURI` (54/54), `decodeURIComponent` (55/55), `encodeURI` (30/30), `encodeURIComponent` (30/30), `GeneratorPrototype` (61/61), `global` (19/19), `Infinity` (5/5), `isFinite` (15/15), `isNaN` (15/15), `MapIteratorPrototype` (11/11), `Math` (317/317), `NaN` (5/5), `parseFloat` (54/54), `parseInt` (55/55), `Reflect` (152/152), `RegExpStringIteratorPrototype` (17/17), `SetIteratorPrototype` (11/11), `StringIteratorPrototype` (7/7), `TypedArray` (1,213/1,213), `Uint8Array` (68/68), `undefined` (6/6).
+- **100.0% (26 suites):** `ArrayIteratorPrototype` (27/27), `AsyncFromSyncIteratorPrototype` (38/38), `AsyncFunction` (5/5), `AsyncGeneratorPrototype` (48/48), `AsyncIteratorPrototype` (4/4), `decodeURI` (54/54), `decodeURIComponent` (55/55), `encodeURI` (30/30), `encodeURIComponent` (30/30), `GeneratorPrototype` (61/61), `global` (19/19), `Infinity` (5/5), `isFinite` (15/15), `isNaN` (15/15), `MapIteratorPrototype` (11/11), `Math` (327/327), `NaN` (5/5), `parseFloat` (54/54), `parseInt` (55/55), `Reflect` (152/152), `RegExpStringIteratorPrototype` (17/17), `SetIteratorPrototype` (11/11), `StringIteratorPrototype` (7/7), `TypedArray` (1,213/1,213), `Uint8Array` (68/68), `undefined` (6/6).
 - **99.0–99.9%:** `Promise` (631/632, 99.8%), `Iterator` (401/402, 99.8%), `Set` (381/382, 99.7%), `String` (1,118/1,121, 99.7%), `Number` (336/337, 99.7%), `DataView` (478/480, 99.6%), `Map` (200/201, 99.5%), `Date` (599/602, 99.5%), `Array` (2,907/2,923, 99.5%), `Object` (3,282/3,303, 99.4%), `WeakMap` (137/138, 99.3%), `RegExp` (1,504/1,515, 99.3%), `ArrayBuffer` (114/115, 99.1%).
 - **90.0–98.9%:** `WeakSet` (84/85, 98.8%), `BigInt` (75/76, 98.7%), `JSON` (143/145, 98.6%), `Boolean` (46/47, 97.9%), `TypedArrayConstructors` (645/667, 96.7%), `AggregateError` (22/23, 95.7%), `Function` (246/259, 95.0%), `NativeErrors` (80/86, 93.0%), `ThrowTypeError` (13/14, 92.9%), `Error` (63/68, 92.6%).
 - **< 90% (primarily `$262.createRealm`):** `Proxy` (263/299, 88.0%), `Symbol` (74/89, 83.1%), `AsyncGeneratorFunction` (3/4, 75.0%), `GeneratorFunction` (3/4, 75.0%), `eval` (0/1, 0.0%).
@@ -68,7 +69,7 @@ Measured for v0.2.0 (`7ccb3f7` plus the version bump) against Test262 `4db99ac4`
 
 ## Remaining Spec Edge Cases for Future Improvements
 
-The section totals are from the v0.2.0 run; the itemized counts inside each section are from the M69 analysis and have not been re-classified.
+The section totals are from the latest run (unchanged since v0.2.0); the itemized counts inside each section are from the M69 analysis and have not been re-classified.
 
 ### Host Test Hooks (173 of 206 failures)
 1. **`$262.createRealm` (167) & `$262.evalScript` (6)**: cross-realm prototype checks (`proto-from-ctor-realm`) and `evalScript` host hooks are not implemented in the CLI stub (5 additional `language/global-code/script-decl-*` tests also expect `evalScript` to throw `SyntaxError`/`TypeError` rather than `Error`).

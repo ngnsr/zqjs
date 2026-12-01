@@ -1273,24 +1273,35 @@ const math_random: Native = .{ .name = "random", .call = mathRandom };
 
 const math_sum_precise: Native = .{ .name = "sumPrecise", .length = 1, .call = mathSumPrecise };
 
+inline fn fastToNumber(rt: *Runtime, v: Value) Error!f64 {
+    if (v.isNumber()) return v.asNumber();
+    return ops.toNumber(rt, v);
+}
+
+inline fn fastToInt32(n: f64) i32 {
+    if (n >= -2147483648.0 and n < 2147483648.0) return @intFromFloat(n);
+    if (n >= 2147483648.0 and n < 4294967296.0) return @bitCast(@as(u32, @intFromFloat(n)));
+    return ops.toInt32(n);
+}
+
 fn mathAbs(rt: *Runtime, _: Value, args: []const Value) Error!Value {
-    return Value.fromNumber(@abs(try ops.toNumber(rt, common.arg(args, 0))));
+    return Value.fromNumber(@abs(try fastToNumber(rt, common.arg(args, 0))));
 }
 
 fn mathFloor(rt: *Runtime, _: Value, args: []const Value) Error!Value {
-    return Value.fromNumber(@floor(try ops.toNumber(rt, common.arg(args, 0))));
+    return Value.fromNumber(@floor(try fastToNumber(rt, common.arg(args, 0))));
 }
 
 fn mathCeil(rt: *Runtime, _: Value, args: []const Value) Error!Value {
-    return Value.fromNumber(@ceil(try ops.toNumber(rt, common.arg(args, 0))));
+    return Value.fromNumber(@ceil(try fastToNumber(rt, common.arg(args, 0))));
 }
 
 fn mathTrunc(rt: *Runtime, _: Value, args: []const Value) Error!Value {
-    return Value.fromNumber(@trunc(try ops.toNumber(rt, common.arg(args, 0))));
+    return Value.fromNumber(@trunc(try fastToNumber(rt, common.arg(args, 0))));
 }
 
 fn mathRound(rt: *Runtime, _: Value, args: []const Value) Error!Value {
-    const x = try ops.toNumber(rt, common.arg(args, 0));
+    const x = try fastToNumber(rt, common.arg(args, 0));
     if (!std.math.isFinite(x) or x == 0.0) return Value.fromNumber(x);
     if (x >= -0.5 and x < 0.0) return Value.fromNumber(-0.0);
     if (@abs(x) >= 4503599627370496.0) return Value.fromNumber(x);
@@ -1302,7 +1313,7 @@ fn mathMin(rt: *Runtime, _: Value, args: []const Value) Error!Value {
     var best = std.math.inf(f64);
     var saw_nan = false;
     for (args) |a| {
-        const v = try ops.toNumber(rt, a);
+        const v = try fastToNumber(rt, a);
         if (std.math.isNan(v)) {
             saw_nan = true;
         } else if (!saw_nan) {
@@ -1316,7 +1327,7 @@ fn mathMax(rt: *Runtime, _: Value, args: []const Value) Error!Value {
     var best = -std.math.inf(f64);
     var saw_nan = false;
     for (args) |a| {
-        const v = try ops.toNumber(rt, a);
+        const v = try fastToNumber(rt, a);
         if (std.math.isNan(v)) {
             saw_nan = true;
         } else if (!saw_nan) {
@@ -1327,13 +1338,13 @@ fn mathMax(rt: *Runtime, _: Value, args: []const Value) Error!Value {
 }
 
 fn mathPow(rt: *Runtime, _: Value, args: []const Value) Error!Value {
-    const base = try ops.toNumber(rt, common.arg(args, 0));
-    const exp = try ops.toNumber(rt, common.arg(args, 1));
+    const base = try fastToNumber(rt, common.arg(args, 0));
+    const exp = try fastToNumber(rt, common.arg(args, 1));
     return Value.fromNumber(ops.pow(base, exp));
 }
 
 fn mathSqrt(rt: *Runtime, _: Value, args: []const Value) Error!Value {
-    return Value.fromNumber(std.math.sqrt(try ops.toNumber(rt, common.arg(args, 0))));
+    return Value.fromNumber(std.math.sqrt(try fastToNumber(rt, common.arg(args, 0))));
 }
 
 fn mathSin(rt: *Runtime, _: Value, args: []const Value) Error!Value {
@@ -1459,24 +1470,33 @@ fn mathCbrt(rt: *Runtime, _: Value, args: []const Value) Error!Value {
 }
 
 fn mathSign(rt: *Runtime, _: Value, args: []const Value) Error!Value {
-    const x = try ops.toNumber(rt, common.arg(args, 0));
+    const x = try fastToNumber(rt, common.arg(args, 0));
     if (std.math.isNan(x) or x == 0.0) return Value.fromNumber(x);
     return Value.fromNumber(if (x > 0.0) 1.0 else -1.0);
 }
 
 fn mathClz32(rt: *Runtime, _: Value, args: []const Value) Error!Value {
-    const u = ops.toUint32(try ops.toNumber(rt, common.arg(args, 0)));
-    return Value.fromNumber(@floatFromInt(@clz(u)));
+    const u: u32 = @bitCast(fastToInt32(try fastToNumber(rt, common.arg(args, 0))));
+    return .{ .bits = @bitCast(@as(f64, @floatFromInt(@clz(u)))) };
 }
 
-fn mathImul(rt: *Runtime, _: Value, args: []const Value) Error!Value {
+noinline fn mathImulSlow(rt: *Runtime, args: []const Value) Error!Value {
     const a: i32 = @bitCast(ops.toUint32(try ops.toNumber(rt, common.arg(args, 0))));
     const b: i32 = @bitCast(ops.toUint32(try ops.toNumber(rt, common.arg(args, 1))));
     return Value.fromNumber(@floatFromInt(a *% b));
 }
 
+fn mathImul(rt: *Runtime, _: Value, args: []const Value) Error!Value {
+    if (args.len >= 2 and args[0].isNumber() and args[1].isNumber()) {
+        const a = fastToInt32(args[0].asNumber());
+        const b = fastToInt32(args[1].asNumber());
+        return .{ .bits = @bitCast(@as(f64, @floatFromInt(a *% b))) };
+    }
+    return mathImulSlow(rt, args);
+}
+
 fn mathFround(rt: *Runtime, _: Value, args: []const Value) Error!Value {
-    const x = try ops.toNumber(rt, common.arg(args, 0));
+    const x = try fastToNumber(rt, common.arg(args, 0));
     if (!std.math.isFinite(x) or x == 0.0) return Value.fromNumber(x);
     return Value.fromNumber(@as(f64, @floatCast(@as(f32, @floatCast(x)))));
 }

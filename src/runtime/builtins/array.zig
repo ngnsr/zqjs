@@ -187,23 +187,29 @@ fn ensureWritableArrayLength(rt: *Runtime, o_val: Value) Error!void {
 }
 
 fn arrayPush(rt: *Runtime, this: Value, args: []const Value) Error!Value {
-    const o_val = try common.toObjectReceiver(rt, this);
-    if (o_val.isObject() and o_val.asObject().kind == .array) {
-        const a = o_val.asObject();
-        const cur = a.kind.array.items.len;
-        if (a.extensible and a.array_length_writable and !a.has_index_overrides and
-            args.len <= heap_mod.Heap.MAX_DENSE_ARRAY_LEN and
-            cur <= heap_mod.Heap.MAX_DENSE_ARRAY_LEN - args.len and
-            try hasCleanArrayProtoChain(rt, a))
-        {
-            if (args.len == 1) {
-                try rt.heap.appendElement(a, args[0]);
-            } else if (args.len > 1) {
-                try rt.heap.appendElements(a, args);
+    if (this.isObject()) {
+        const a = this.asObject();
+        if (a.kind == .array) {
+            const cur = a.kind.array.items.len;
+            if (a.extensible and a.array_length_writable and !a.has_index_overrides and
+                args.len <= heap_mod.Heap.MAX_DENSE_ARRAY_LEN and
+                cur <= heap_mod.Heap.MAX_DENSE_ARRAY_LEN - args.len and
+                hasCleanArrayProtoChainFast(rt, a))
+            {
+                if (args.len == 1) {
+                    try rt.heap.appendElement(a, args[0]);
+                } else if (args.len > 1) {
+                    try rt.heap.appendElements(a, args);
+                }
+                return .{ .bits = @bitCast(@as(f64, @floatFromInt(a.kind.array.items.len))) };
             }
-            return Value.fromNumber(@floatFromInt(a.kind.array.items.len));
         }
     }
+    return arrayPushSlow(rt, this, args);
+}
+
+noinline fn arrayPushSlow(rt: *Runtime, this: Value, args: []const Value) Error!Value {
+    const o_val = try common.toObjectReceiver(rt, this);
     var root_buf = [_]Value{o_val};
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
@@ -230,22 +236,28 @@ fn arrayPush(rt: *Runtime, this: Value, args: []const Value) Error!Value {
 }
 
 fn arrayPop(rt: *Runtime, this: Value, _: []const Value) Error!Value {
-    const o_val = try common.toObjectReceiver(rt, this);
-    if (o_val.isObject() and o_val.asObject().kind == .array) {
-        const a = o_val.asObject();
-        const items = a.kind.array.items;
-        if (items.len == 0) {
-            try ensureWritableArrayLength(rt, o_val);
-            return .undefined;
-        }
-        if (!items[items.len - 1].isHole() and
-            a.array_elements_configurable and
-            a.array_length_writable and
-            try hasCleanArrayProtoChain(rt, a))
-        {
-            return rt.heap.popElement(a).?;
+    if (this.isObject()) {
+        const a = this.asObject();
+        if (a.kind == .array) {
+            const items = a.kind.array.items;
+            if (items.len == 0) {
+                if (a.array_length_writable) return .undefined;
+                return arrayPopSlow(rt, this);
+            }
+            if (!items[items.len - 1].isHole() and
+                a.array_elements_configurable and
+                a.array_length_writable and
+                !a.has_index_overrides)
+            {
+                return rt.heap.popElement(a).?;
+            }
         }
     }
+    return arrayPopSlow(rt, this);
+}
+
+noinline fn arrayPopSlow(rt: *Runtime, this: Value) Error!Value {
+    const o_val = try common.toObjectReceiver(rt, this);
     var root_buf = [_]Value{ o_val, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
@@ -268,7 +280,48 @@ fn arrayPop(rt: *Runtime, this: Value, _: []const Value) Error!Value {
     return root_buf[1];
 }
 
+inline fn hasDefaultArraySpeciesFast(rt: *const Runtime, a: *const Object) ?*const builtins.Realm {
+    const r = builtins.realmIfInit(rt) orelse return null;
+    if (a.props != .shaped or a.props.shaped.shape != null) return null;
+    if (!hasCleanArrayProtoChainFast(rt, a)) return null;
+    if (r.array_prototype.props.getShapedSlot(38).bits != Value.fromNative(&builtins.array_global).bits) return null;
+    const species_prop = r.array_namespace.props.get(heap_mod.PropKey.fromSymbol(r.sym_species)) orelse return null;
+    if (!species_prop.is_accessor or species_prop.value.bits != Value.fromNative(&common.species_getter).bits) return null;
+    return r;
+}
+
+inline fn resolveFastSliceBound(v: Value, len: usize, default_val: usize) ?usize {
+    if (v.isUndefined()) return default_val;
+    if (!v.isNumber()) return null;
+    const n = v.asNumber();
+    if (std.math.isNan(n) or n == 0.0) return 0;
+    return common.resolveRelativeIndex(@trunc(n), len);
+}
+
 fn arraySlice(rt: *Runtime, this: Value, args: []const Value) Error!Value {
+    if (this.isObject()) {
+        const a = this.asObject();
+        if (a.kind == .array and !a.has_index_overrides) {
+            if (hasDefaultArraySpeciesFast(rt, a)) |r| {
+                const cur_items = a.kind.array.items;
+                const len = cur_items.len;
+                const start: usize = if (args.len == 0) 0 else (resolveFastSliceBound(args[0], len, 0) orelse return arraySliceSlow(rt, this, args));
+                const end: usize = if (args.len <= 1) len else (resolveFastSliceBound(args[1], len, len) orelse return arraySliceSlow(rt, this, args));
+                if (start >= end) {
+                    return Value.fromObject(try rt.heap.newArray(r.array_prototype));
+                }
+                if (!hasHoles(cur_items[start..end])) {
+                    const out = try rt.heap.newArray(r.array_prototype);
+                    try rt.heap.appendElements(out, cur_items[start..end]);
+                    return Value.fromObject(out);
+                }
+            }
+        }
+    }
+    return arraySliceSlow(rt, this, args);
+}
+
+noinline fn arraySliceSlow(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const o_val = try common.toObjectReceiver(rt, this);
     var root_buf = [_]Value{ o_val, .undefined, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
@@ -1822,8 +1875,25 @@ pub fn isArray(rt: *Runtime, v: Value) Error!bool {
     return false;
 }
 
+noinline fn isArrayProxySlow(rt: *Runtime, start: *Object) Error!bool {
+    var cur = Value.fromObject(start);
+    while (cur.isObject()) {
+        if (cur.asObject().kind == .array or cur.asObject().builtin == .array_prototype) return true;
+        if (cur.asObject().kind != .proxy) return false;
+        try rt.checkNativeStack();
+        cur = cur.asObject().kind.proxy.target orelse return rt.throw(.TypeError, &.{.{ .ascii = "Cannot perform 'IsArray' on a proxy that has been revoked" }});
+    }
+    return false;
+}
+
 fn arrayIsArray(rt: *Runtime, _: Value, args: []const Value) Error!Value {
-    return Value.fromBool(try isArray(rt, common.arg(args, 0)));
+    if (args.len == 0) return Value.false_val;
+    const v = args[0];
+    if (!v.isObject()) return Value.false_val;
+    const o = v.asObject();
+    if (o.kind == .array) return Value.true_val;
+    if (o.kind != .proxy) return Value.fromBool(o.builtin == .array_prototype);
+    return Value.fromBool(try isArrayProxySlow(rt, o));
 }
 
 fn arrayOf(rt: *Runtime, this: Value, args: []const Value) Error!Value {

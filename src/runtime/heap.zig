@@ -682,18 +682,109 @@ pub const GeneratorState = struct {
     queue: std.ArrayList(AsyncGenRequest) = .empty,
 };
 
-pub const PromiseReaction = struct {
-    child: ?*Object,
-    on_fulfilled: Value,
-    on_rejected: Value,
-    coroutine: ?*Coroutine = null,
+pub const PromiseReaction = union(enum) {
+    js: struct {
+        child: ?*Object,
+        on_fulfilled: Value,
+        on_rejected: Value,
+    },
+    await_co: *Coroutine,
+    combinator_all: struct {
+        state: *Object,
+        index: u32,
+    },
 };
 
 pub const PromiseState = struct {
     state: PromiseStateTag = .pending,
     already_resolved: bool = false,
+    reactions_tag: enum(u8) { empty, single_js, single_await, single_all, many } = .empty,
+    single_all_index: u32 = 0,
     result: Value = .undefined,
-    reactions: std.ArrayList(PromiseReaction) = .empty,
+    reactions_data: union {
+        none: void,
+        single_js: struct {
+            child: ?*Object,
+            on_fulfilled: Value,
+            on_rejected: Value,
+        },
+        single_await: *Coroutine,
+        single_all: *Object,
+        many: std.ArrayList(PromiseReaction),
+    } = .{ .none = {} },
+
+    pub fn reactionCount(self: *const PromiseState) usize {
+        return switch (self.reactions_tag) {
+            .empty => 0,
+            .single_js, .single_await, .single_all => 1,
+            .many => self.reactions_data.many.items.len,
+        };
+    }
+
+    pub fn appendReaction(self: *PromiseState, alloc: Allocator, rx: PromiseReaction) error{OutOfMemory}!void {
+        switch (self.reactions_tag) {
+            .empty => switch (rx) {
+                .js => |j| {
+                    self.reactions_tag = .single_js;
+                    self.reactions_data = .{ .single_js = .{
+                        .child = j.child,
+                        .on_fulfilled = j.on_fulfilled,
+                        .on_rejected = j.on_rejected,
+                    } };
+                },
+                .await_co => |co| {
+                    self.reactions_tag = .single_await;
+                    self.reactions_data = .{ .single_await = co };
+                },
+                .combinator_all => |a| {
+                    self.reactions_tag = .single_all;
+                    self.single_all_index = a.index;
+                    self.reactions_data = .{ .single_all = a.state };
+                },
+            },
+            .single_js => {
+                const prev = self.reactions_data.single_js;
+                var list: std.ArrayList(PromiseReaction) = .empty;
+                try list.ensureTotalCapacity(alloc, 2);
+                list.appendAssumeCapacity(.{ .js = .{
+                    .child = prev.child,
+                    .on_fulfilled = prev.on_fulfilled,
+                    .on_rejected = prev.on_rejected,
+                } });
+                list.appendAssumeCapacity(rx);
+                self.reactions_tag = .many;
+                self.reactions_data = .{ .many = list };
+            },
+            .single_await => {
+                const prev = self.reactions_data.single_await;
+                var list: std.ArrayList(PromiseReaction) = .empty;
+                try list.ensureTotalCapacity(alloc, 2);
+                list.appendAssumeCapacity(.{ .await_co = prev });
+                list.appendAssumeCapacity(rx);
+                self.reactions_tag = .many;
+                self.reactions_data = .{ .many = list };
+            },
+            .single_all => {
+                const prev_state = self.reactions_data.single_all;
+                const prev_idx = self.single_all_index;
+                var list: std.ArrayList(PromiseReaction) = .empty;
+                try list.ensureTotalCapacity(alloc, 2);
+                list.appendAssumeCapacity(.{ .combinator_all = .{ .state = prev_state, .index = prev_idx } });
+                list.appendAssumeCapacity(rx);
+                self.reactions_tag = .many;
+                self.reactions_data = .{ .many = list };
+            },
+            .many => try self.reactions_data.many.append(alloc, rx),
+        }
+    }
+
+    pub fn deinitReactions(self: *PromiseState, alloc: Allocator) void {
+        if (self.reactions_tag == .many) {
+            self.reactions_data.many.deinit(alloc);
+        }
+        self.reactions_tag = .empty;
+        self.reactions_data = .{ .none = {} };
+    }
 };
 
 pub const RegExpState = struct {
@@ -1397,11 +1488,25 @@ pub const Heap = struct {
                 },
                 .promise => |pr| {
                     visitValue(pr.result, &scan, RememberedScan.child);
-                    for (pr.reactions.items) |rx| {
-                        if (rx.child) |ch| RememberedScan.child(&scan, &ch.obj);
-                        if (rx.coroutine) |co| RememberedScan.child(&scan, &co.obj);
-                        visitValue(rx.on_fulfilled, &scan, RememberedScan.child);
-                        visitValue(rx.on_rejected, &scan, RememberedScan.child);
+                    switch (pr.reactions_tag) {
+                        .empty => {},
+                        .single_js => {
+                            const j = pr.reactions_data.single_js;
+                            if (j.child) |ch| RememberedScan.child(&scan, &ch.obj);
+                            visitValue(j.on_fulfilled, &scan, RememberedScan.child);
+                            visitValue(j.on_rejected, &scan, RememberedScan.child);
+                        },
+                        .single_await => RememberedScan.child(&scan, &pr.reactions_data.single_await.obj),
+                        .single_all => RememberedScan.child(&scan, &pr.reactions_data.single_all.obj),
+                        .many => for (pr.reactions_data.many.items) |rx| switch (rx) {
+                            .js => |j| {
+                                if (j.child) |ch| RememberedScan.child(&scan, &ch.obj);
+                                visitValue(j.on_fulfilled, &scan, RememberedScan.child);
+                                visitValue(j.on_rejected, &scan, RememberedScan.child);
+                            },
+                            .await_co => |co| RememberedScan.child(&scan, &co.obj),
+                            .combinator_all => |a| RememberedScan.child(&scan, &a.state.obj),
+                        },
                     }
                 },
                 .regexp => |re| {
@@ -3134,7 +3239,7 @@ pub const Heap = struct {
                     .map, .set => |*table| table.deinit(h.allocator()),
                     .iterator => {},
                     .generator => |*g| g.queue.deinit(h.allocator()),
-                    .promise => |*pr| pr.reactions.deinit(h.allocator()),
+                    .promise => |*pr| pr.deinitReactions(h.allocator()),
                     .regexp => |re| {
                         re.program.deinit(h.allocator());
                         h.allocator().destroy(re);
@@ -3401,11 +3506,25 @@ pub fn forEachChild(obj: *Obj, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *
                 },
                 .promise => |pr| {
                     visitValue(pr.result, ctx, visit);
-                    for (pr.reactions.items) |rx| {
-                        if (rx.child) |ch| visit(ctx, &ch.obj);
-                        if (rx.coroutine) |co| visit(ctx, &co.obj);
-                        visitValue(rx.on_fulfilled, ctx, visit);
-                        visitValue(rx.on_rejected, ctx, visit);
+                    switch (pr.reactions_tag) {
+                        .empty => {},
+                        .single_js => {
+                            const j = pr.reactions_data.single_js;
+                            if (j.child) |ch| visit(ctx, &ch.obj);
+                            visitValue(j.on_fulfilled, ctx, visit);
+                            visitValue(j.on_rejected, ctx, visit);
+                        },
+                        .single_await => visit(ctx, &pr.reactions_data.single_await.obj),
+                        .single_all => visit(ctx, &pr.reactions_data.single_all.obj),
+                        .many => for (pr.reactions_data.many.items) |rx| switch (rx) {
+                            .js => |j| {
+                                if (j.child) |ch| visit(ctx, &ch.obj);
+                                visitValue(j.on_fulfilled, ctx, visit);
+                                visitValue(j.on_rejected, ctx, visit);
+                            },
+                            .await_co => |co| visit(ctx, &co.obj),
+                            .combinator_all => |a| visit(ctx, &a.state.obj),
+                        },
                     }
                 },
                 .regexp => |re| {

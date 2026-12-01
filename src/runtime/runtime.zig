@@ -95,11 +95,12 @@ pub const ValueRoots = struct {
 
 /// Queued Promise reaction or adoption microtask (M18).
 pub const Microtask = struct {
-    kind: enum { reaction, adopt, resolve_promise, await_resume },
+    kind: enum { reaction, adopt, resolve_promise, await_resume, combinator_all_fulfill },
     child: ?*heap_mod.Object = null,
     cb: Value = .undefined,
     arg: Value = .undefined,
     adopt_rejected: bool = false,
+    all_index: u32 = 0,
     coroutine: ?*heap_mod.Coroutine = null,
 };
 
@@ -698,6 +699,11 @@ pub const Runtime = struct {
             .await_resume => {
                 if (job.coroutine) |co| {
                     try @import("coroutine.zig").resumeCoroutine(rt, co, job.arg, job.adopt_rejected);
+                }
+            },
+            .combinator_all_fulfill => {
+                if (job.child) |state_arr| {
+                    try builtins_mod.combinatorAllFulfillDirect(rt, state_arr, job.all_index, job.arg);
                 }
             },
         }

@@ -86,6 +86,7 @@ pub const callPromiseCapability = promise.callPromiseCapability;
 pub const resolvePromiseValue = promise.resolvePromiseValue;
 pub const adoptPromiseNow = promise.adoptPromiseNow;
 pub const settlePromiseFromJob = promise.settlePromiseFromJob;
+pub const combinatorAllFulfillDirect = promise.combinatorAllFulfillDirect;
 pub const getIterator = iterator.getIterator;
 pub const iteratorNextVal = iterator.iteratorNextVal;
 pub const iteratorClose = iterator.iteratorClose;

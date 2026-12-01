@@ -237,6 +237,30 @@ pub fn startGenerator(
     return Value.fromObject(try rt.heap.newGenerator(proto, co, is_async));
 }
 
+threadlocal var unboxed_step_active: bool = false;
+threadlocal var last_yield_was_unboxed: bool = false;
+
+pub fn isUnboxedStepActive() bool {
+    return unboxed_step_active;
+}
+
+pub fn markLastYieldUnboxed() void {
+    last_yield_was_unboxed = true;
+}
+
+pub fn clearLastYieldUnboxed() void {
+    last_yield_was_unboxed = false;
+}
+
+pub const UnboxedGenStep = union(enum) {
+    /// Normal yielded value (no `{ value, done }` JS object allocated).
+    yielded: Value,
+    /// Raw `{ value, done }` object forwarded from a custom iterator inside `yield*`.
+    raw_yield: Value,
+    /// Generator completed with return value `Value`.
+    returned: Value,
+};
+
 /// `%GeneratorPrototype%.next/throw/return` on generator `gen` (D67): the iterator result,
 /// or the raw inner result of a `yield*`.
 pub fn resumeGenerator(rt: *Runtime, gen: *heap.Object, mode: ResumeMode, val: Value) Error!Value {
@@ -257,20 +281,89 @@ pub fn resumeGenerator(rt: *Runtime, gen: *heap.Object, mode: ResumeMode, val: V
     try rt.checkNativeStack(); // D60; the generator stays suspended on a fault
     g.state = .executing;
     co.state = .running;
-    errdefer completeGenerator(rt, gen);
+    errdefer {
+        last_yield_was_unboxed = false;
+        completeGenerator(rt, gen);
+    }
+    const prev_unboxed = unboxed_step_active;
+    unboxed_step_active = false;
+    defer unboxed_step_active = prev_unboxed;
     const resume_fn: ResumeFn = @ptrCast(@alignCast(co.vtable.@"resume"));
     switch (try resume_fn(eng, val, mode)) {
         .yielded => |y| {
+            const was_unboxed = last_yield_was_unboxed;
+            last_yield_was_unboxed = false;
             try suspendGenerator(rt, co);
             g.state = .suspended_yield;
-            return if (y.raw) y.value else builtins.iterResult(rt, y.value, false);
+            if (y.raw and !was_unboxed) return y.value;
+            return builtins.iterResult(rt, y.value, false);
         },
         .returned => |v| {
+            last_yield_was_unboxed = false;
             completeGenerator(rt, gen);
             return builtins.iterResult(rt, v, true);
         },
-        .threw => return error.Thrown,
-        .awaiting => return rt.bug("await in a generator"),
+        .threw => {
+            last_yield_was_unboxed = false;
+            return error.Thrown;
+        },
+        .awaiting => {
+            last_yield_was_unboxed = false;
+            return rt.bug("await in a generator");
+        },
+    }
+}
+
+/// Unboxed sync generator step (for internal iterator stepping and `yield*` delegation):
+/// returns the yielded or returned value directly without allocating `{ value, done }`.
+pub fn resumeGeneratorUnboxed(rt: *Runtime, gen: *heap.Object, mode: ResumeMode, val: Value) Error!UnboxedGenStep {
+    const g = &gen.kind.generator;
+    switch (g.state) {
+        .executing => return rt.throw(.TypeError, &.{.{ .ascii = "Generator is already running" }}),
+        .suspended_start => if (mode != .next) completeGenerator(rt, gen),
+        .suspended_yield, .completed => {},
+        .awaiting_return => return rt.bug("a sync generator awaiting return"),
+    }
+    if (g.state == .completed) return switch (mode) {
+        .next => .{ .returned = .undefined },
+        .@"return" => .{ .returned = val },
+        .throw => rt.throwValue(val),
+    };
+    const co = g.co.?;
+    const eng = co.engine orelse return rt.bug("a suspended generator without an engine");
+    try rt.checkNativeStack(); // D60; the generator stays suspended on a fault
+    g.state = .executing;
+    co.state = .running;
+    errdefer {
+        last_yield_was_unboxed = false;
+        completeGenerator(rt, gen);
+    }
+    const prev_unboxed = unboxed_step_active;
+    unboxed_step_active = true;
+    defer unboxed_step_active = prev_unboxed;
+    const resume_fn: ResumeFn = @ptrCast(@alignCast(co.vtable.@"resume"));
+    switch (try resume_fn(eng, val, mode)) {
+        .yielded => |y| {
+            const was_unboxed = last_yield_was_unboxed;
+            last_yield_was_unboxed = false;
+            try suspendGenerator(rt, co);
+            g.state = .suspended_yield;
+            if (y.raw and !was_unboxed) return .{ .raw_yield = y.value };
+            return .{ .yielded = y.value };
+        },
+        .returned => |v| {
+            last_yield_was_unboxed = false;
+            completeGenerator(rt, gen);
+            return .{ .returned = v };
+        },
+        .threw => {
+            last_yield_was_unboxed = false;
+            return error.Thrown;
+        },
+        .awaiting => {
+            last_yield_was_unboxed = false;
+            return rt.bug("await in a generator");
+        },
     }
 }
 

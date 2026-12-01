@@ -214,7 +214,8 @@ pub const PropIc = struct {
     /// 10 = String.prototype shaped read, 11 = String.prototype dict read,
     /// 12 = builtin global target (validated against global_object version),
     /// 13 = global_object own shaped data read, 14 = global_object own dict data read,
-    /// 15 = 3-hop greatgrandproto shaped read, 16 = 3-hop greatgrandproto dict read.
+    /// 15 = 3-hop greatgrandproto shaped read, 16 = 3-hop greatgrandproto dict read,
+    /// 25 = private field slot hint.
     kind: u8 = 0,
 };
 
@@ -311,6 +312,10 @@ pub const Runtime = struct {
     /// Cached interned `typeof` result strings, populated lazily by `ops.typeOf` and rooted in `markRoots`.
     /// Kept after `steps`/`max_steps`/`prop_ic` so hot `Runtime` field offsets and cache lines never shift.
     typeof_strings: [8]?*heap_mod.String = @splat(null),
+    /// Opaque reusable scratch buffers for nested VM calls (`Vm.callNested`), owned and
+    /// freed by `Runtime.deinit` so `Vm` struct layout stays untouched.
+    vm_scratch: ?*anyopaque = null,
+    vm_scratch_deinit: ?*const fn (Allocator, *anyopaque) void = null,
 
     pub const default_random_seed: u64 = 0x9e3779b97f4a7c15;
 
@@ -382,6 +387,10 @@ pub const Runtime = struct {
         rt.deleted_native_props.deinit(rt.gpa);
         rt.microtasks.deinit(rt.gpa);
         if (rt.prop_ic) |ic| rt.gpa.destroy(ic);
+        if (rt.vm_scratch) |s| {
+            if (rt.vm_scratch_deinit) |deinit_fn| deinit_fn(rt.gpa, s);
+            rt.vm_scratch = null;
+        }
         if (op_profile.enabled) op_profile.finish();
         rt.modules.deinit(rt.gpa);
         rt.heap.deinit();

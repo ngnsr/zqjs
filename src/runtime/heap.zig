@@ -2838,9 +2838,13 @@ pub const Heap = struct {
         h.barrier(&c.obj, null, key_val);
     }
 
-    pub inline fn getPrivateProp(h: *const Heap, o: *const Object, pk: PrivateKey) ?Property {
+    pub inline fn objectPrivateProps(h: *const Heap, o: *const Object) ?*PrivateMap {
         if (!o.has_private_props) return null;
-        const pp = h.private_props.get(o) orelse return null;
+        return h.private_props.get(o);
+    }
+
+    pub inline fn getPrivateProp(h: *const Heap, o: *const Object, pk: PrivateKey) ?Property {
+        const pp = h.objectPrivateProps(o) orelse return null;
         return pp.get(pk);
     }
 
@@ -2905,6 +2909,16 @@ pub const Heap = struct {
             },
             else => unreachable,
         }
+    }
+
+    /// Stores `value` into an already-validated writable data slot `slot` of `pp`
+    /// (the side-table `PrivateMap` for `o`), running the generational write barrier.
+    pub inline fn storePrivateSlot(h: *Heap, o: *Object, pp: *PrivateMap, slot: usize, value: Value) void {
+        o.obj.checkLive();
+        const p = &pp.values()[slot];
+        const old = p.value;
+        p.value = value;
+        h.barrier(&o.obj, old, value);
     }
 
     pub fn storeObjectProto(h: *Heap, o: *Object, proto: ?*Object) void {

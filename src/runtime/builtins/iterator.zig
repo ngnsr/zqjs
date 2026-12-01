@@ -22,6 +22,7 @@ pub fn register(rt: *Runtime, r: *const builtins.Realm) Error!void {
     try common.symbolMethod(rt, r.iterator_prototype, r.sym_iterator, &iterator_self);
     try common.immutableConstant(rt, r.iterator_namespace, "prototype", Value.fromObject(r.iterator_prototype));
     try common.method(rt, r.iterator_namespace, "from", &iterator_from);
+    try common.method(rt, r.iterator_namespace, "concat", &iterator_concat);
     try object.defineAccessor(rt, Value.fromObject(r.iterator_prototype), try object.named(rt, "constructor"), Value.fromNative(&iterator_proto_ctor_get), false, false);
     try object.defineAccessor(rt, Value.fromObject(r.iterator_prototype), try object.named(rt, "constructor"), Value.fromNative(&iterator_proto_ctor_set), true, false);
     try object.defineAccessor(rt, Value.fromObject(r.iterator_prototype), .{ .symbol = r.sym_to_string_tag }, Value.fromNative(&iterator_proto_tag_get), false, false);
@@ -37,6 +38,7 @@ pub fn register(rt: *Runtime, r: *const builtins.Realm) Error!void {
     try common.method(rt, r.iterator_prototype, "some", &iterator_some);
     try common.method(rt, r.iterator_prototype, "every", &iterator_every);
     try common.method(rt, r.iterator_prototype, "find", &iterator_find);
+    try common.method(rt, r.iterator_prototype, "join", &iterator_join);
     try common.method(rt, r.array_iterator_prototype, "next", &iterator_next);
     try common.defineToStringTag(rt, r.array_iterator_prototype, r.sym_to_string_tag, "Array Iterator");
     try common.method(rt, r.string_iterator_prototype, "next", &iterator_next);
@@ -87,6 +89,8 @@ fn iteratorSelf(_: *Runtime, this: Value, _: []const Value) Error!Value {
 
 const iterator_from: Native = .{ .name = "from", .length = 1, .call = iteratorFrom };
 
+const iterator_concat: Native = .{ .name = "concat", .length = 0, .call = iteratorConcat };
+
 const iterator_proto_ctor_get: Native = .{ .name = "get constructor", .call = iteratorProtoCtorGet };
 
 const iterator_proto_ctor_set: Native = .{ .name = "set constructor", .length = 1, .call = iteratorProtoCtorSet };
@@ -116,6 +120,8 @@ const iterator_some: Native = .{ .name = "some", .length = 1, .call = iteratorSo
 const iterator_every: Native = .{ .name = "every", .length = 1, .call = iteratorEvery };
 
 const iterator_find: Native = .{ .name = "find", .length = 1, .call = iteratorFind };
+
+const iterator_join: Native = .{ .name = "join", .length = 1, .call = iteratorJoin };
 
 const iterator_helper_next: Native = .{ .name = "next", .length = 0, .call = iteratorHelperNext };
 
@@ -304,10 +310,34 @@ fn iteratorWrapReturn(rt: *Runtime, this: Value, _: []const Value) Error!Value {
 }
 
 // Helper env layout:
-// [0]=kind (0=map, 1=filter, 2=take, 3=drop, 4=flatMap)
-// [1]=underlying iter, [2]=underlying next_method, [3]=fn or remaining,
-// [4]=counter, [5]=state (0=suspendedStart, 1=executing, 2=completed),
-// [6]=inner_iter (flatMap), [7]=inner_next (flatMap)
+// [0]=kind (0=map, 1=filter, 2=take, 3=drop, 4=flatMap, 5=concat)
+// [1]=underlying iter (or iterables [item, method, ...] array for concat),
+// [2]=underlying next_method, [3]=fn or remaining,
+// [4]=counter (or next pair index for concat),
+// [5]=state (0=suspendedStart, 1=executing, 2=completed),
+// [6]=inner_iter (flatMap/concat), [7]=inner_next (flatMap/concat)
+
+fn iteratorConcat(rt: *Runtime, _: Value, args: []const Value) Error!Value {
+    const r = try builtins.realm(rt);
+    const iterables = try rt.heap.newArray(null);
+    var root_buf = [_]Value{ Value.fromObject(iterables), .undefined };
+    var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
+    try roots.register(rt);
+    defer roots.unregister(rt);
+
+    for (args) |item| {
+        if (!item.isObjectLike()) {
+            return rt.throw(.TypeError, &.{.{ .ascii = "Iterator.concat argument is not an object" }});
+        }
+        const method = (try object.getMethod(rt, item, .{ .symbol = r.sym_iterator })) orelse {
+            return rt.throw(.TypeError, &.{.{ .ascii = "Iterator.concat argument is not iterable" }});
+        };
+        root_buf[1] = method;
+        try rt.heap.appendElements(iterables, &.{ item, method });
+        root_buf[1] = .undefined;
+    }
+    return newIteratorHelper(rt, 5, Value.fromObject(iterables), .undefined, .undefined);
+}
 
 fn newIteratorHelper(rt: *Runtime, kind_id: f64, iter: Value, next_fn: Value, param: Value) Error!Value {
     const r = try builtins.realm(rt);
@@ -564,6 +594,44 @@ fn iteratorHelperNextVal(rt: *Runtime, iter: *Object) Error!?Value {
                 rt.heap.storeElement(env, 7, inner_next);
             }
         },
+        5 => { // concat
+            const iterables_arr = env.kind.array.items[1].asObject();
+            while (true) {
+                if (!env.kind.array.items[6].isUndefined()) {
+                    const inner_iter = env.kind.array.items[6];
+                    const inner_next = env.kind.array.items[7];
+                    const maybe_inner = iteratorStepDirect(rt, inner_iter, inner_next) catch |e| {
+                        rt.heap.storeElement(env, 6, .undefined);
+                        rt.heap.storeElement(env, 7, .undefined);
+                        return e;
+                    };
+                    if (maybe_inner) |iv| {
+                        rt.heap.storeElement(env, 5, Value.fromNumber(0.0));
+                        return iv;
+                    }
+                    rt.heap.storeElement(env, 6, .undefined);
+                    rt.heap.storeElement(env, 7, .undefined);
+                }
+                const idx: usize = @intFromFloat(env.kind.array.items[4].asNumber());
+                if (idx >= iterables_arr.kind.array.items.len) {
+                    rt.heap.storeElement(env, 5, Value.fromNumber(2.0));
+                    return null;
+                }
+                const item = iterables_arr.kind.array.items[idx];
+                const method = iterables_arr.kind.array.items[idx + 1];
+                rt.heap.storeElement(env, 4, Value.fromNumber(@floatFromInt(idx + 2)));
+                root_buf[2] = item;
+                root_buf[3] = method;
+                const inner_iter = try rt.callCallable(method, item, &.{});
+                root_buf[2] = inner_iter;
+                if (!inner_iter.isObjectLike()) {
+                    return rt.throw(.TypeError, &.{.{ .ascii = "Iterator.concat: Symbol.iterator did not return an object" }});
+                }
+                const inner_next = try object.get(rt, inner_iter, try object.named(rt, "next"));
+                rt.heap.storeElement(env, 6, inner_iter);
+                rt.heap.storeElement(env, 7, inner_next);
+            }
+        },
         else => unreachable,
     }
 }
@@ -587,15 +655,28 @@ fn iteratorHelperReturn(rt: *Runtime, this: Value, _: []const Value) Error!Value
     if (state == 1.0) return rt.throw(.TypeError, &.{.{ .ascii = "Generator is already executing" }});
     if (state == 2.0) return makeIterResult(rt, .undefined, true);
 
-    var root_buf = [_]Value{ this, Value.fromObject(env) };
+    var root_buf = [_]Value{ this, Value.fromObject(env), .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
 
-    rt.heap.storeElement(env, 5, Value.fromNumber(2.0));
+    const kind_id: u8 = @intFromFloat(env.kind.array.items[0].asNumber());
+    rt.heap.storeElement(env, 5, Value.fromNumber(1.0));
+    defer rt.heap.storeElement(env, 5, Value.fromNumber(2.0));
+
     const inner_iter = env.kind.array.items[6];
     const underlying = env.kind.array.items[1];
+    if (kind_id == 5) {
+        if (!inner_iter.isUndefined()) {
+            root_buf[2] = inner_iter;
+            rt.heap.storeElement(env, 6, .undefined);
+            rt.heap.storeElement(env, 7, .undefined);
+            try iteratorCloseDirect(rt, inner_iter, false);
+        }
+        return makeIterResult(rt, .undefined, true);
+    }
     if (!inner_iter.isUndefined()) {
+        root_buf[2] = inner_iter;
         rt.heap.storeElement(env, 6, .undefined);
         rt.heap.storeElement(env, 7, .undefined);
         iteratorCloseDirect(rt, inner_iter, false) catch |e| {
@@ -773,6 +854,52 @@ fn iteratorFind(rt: *Runtime, this: Value, args: []const Value) Error!Value {
         root_buf[3] = .undefined;
     }
     return .undefined;
+}
+
+fn iteratorJoin(rt: *Runtime, this: Value, args: []const Value) Error!Value {
+    if (!this.isObjectLike()) {
+        return rt.throw(.TypeError, &.{.{ .ascii = "Iterator.prototype.join called on non-object" }});
+    }
+    const sep = common.arg(args, 0);
+    var root_buf = [_]Value{ this, sep, .undefined, .undefined, .undefined };
+    var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
+    try roots.register(rt);
+    defer roots.unregister(rt);
+
+    const sep_units: []const u16 = if (sep.isUndefined())
+        &.{','}
+    else blk: {
+        const s_obj = common.toStringObj(rt, sep) catch |e| {
+            if (e == error.Thrown) try iteratorCloseDirect(rt, this, true);
+            return e;
+        };
+        root_buf[2] = Value.fromString(s_obj);
+        break :blk s_obj.units;
+    };
+
+    const next_fn = try object.get(rt, this, try object.named(rt, "next"));
+    root_buf[3] = next_fn;
+
+    var out: std.ArrayList(u16) = .empty;
+    defer out.deinit(rt.gpa);
+    var first = true;
+    while (try iteratorStepDirect(rt, this, next_fn)) |val| {
+        if (first) {
+            first = false;
+        } else {
+            try common.appendUnits(rt, &out, sep_units);
+        }
+        if (val.isUndefined() or val.isNull()) continue;
+        root_buf[4] = val;
+        const elem_s = common.toStringObj(rt, val) catch |e| {
+            if (e == error.Thrown) try iteratorCloseDirect(rt, this, true);
+            return e;
+        };
+        root_buf[4] = Value.fromString(elem_s);
+        try common.appendUnits(rt, &out, elem_s.units);
+        root_buf[4] = .undefined;
+    }
+    return Value.fromString(try rt.heap.newString(&.{.{ .utf16 = out.items }}));
 }
 
 fn isAsciiKey(key: heap_mod.PropKey, comptime ascii: []const u8) bool {
@@ -1623,6 +1750,116 @@ test "dense-array for..of slow path: mutated Symbol.iterator, ArrayIterator.prot
         \\protoIter:3,2,1
         \\protoNext:10,20,30:4
         \\protoReturn:1,2:1
+        \\
+    );
+}
+
+test "ES2026 Error.isError: internal [[ErrorData]] brand across VM and treewalk" {
+    try runIterTestSource(
+        \\class SubError extends Error {}
+        \\class SubTypeError extends TypeError {}
+        \\class SubAggError extends AggregateError {}
+        \\const fake1 = Object.create(Error.prototype);
+        \\const fake2 = Object.setPrototypeOf({ name: "Error", message: "fake" }, Error.prototype);
+        \\const proxyErr = new Proxy(new Error("p"), {});
+        \\print(
+        \\  Error.isError(new Error()),
+        \\  Error.isError(new TypeError()),
+        \\  Error.isError(new RangeError()),
+        \\  Error.isError(new SyntaxError()),
+        \\  Error.isError(new ReferenceError()),
+        \\  Error.isError(new EvalError()),
+        \\  Error.isError(new URIError()),
+        \\  Error.isError(new AggregateError([])),
+        \\  Error.isError(new SubError()),
+        \\  Error.isError(new SubTypeError()),
+        \\  Error.isError(new SubAggError([])),
+        \\  Error.isError(structuredClone(new Error("c")))
+        \\);
+        \\print(
+        \\  Error.isError(Error.prototype),
+        \\  Error.isError(TypeError.prototype),
+        \\  Error.isError(fake1),
+        \\  Error.isError(fake2),
+        \\  Error.isError(proxyErr),
+        \\  Error.isError(null),
+        \\  Error.isError(undefined),
+        \\  Error.isError("Error"),
+        \\  Error.isError(42),
+        \\  Error.isError({})
+        \\);
+    ,
+        \\true true true true true true true true true true true true
+        \\false false false false false false false false false false
+        \\
+    );
+}
+
+test "ES2026 Iterator.concat and Iterator.prototype.join: VM and treewalk parity" {
+    try runIterTestSource(
+        \\// Iterator.concat basic, empty, lazy order, and chaining with join
+        \\print("empty:" + Iterator.concat().join(","));
+        \\print("chain:" + Iterator.concat([1, 2], new Set([3, 4]), [null, undefined, 5]).join("-"));
+        \\print("defaultSep:" + Iterator.concat(["a", null, "b", undefined, "c"]).join());
+        \\print("nullSep:" + ["x", "y"].values().join(null));
+        \\
+        \\// Upfront Symbol.iterator validation in order, lazy iterator creation
+        \\const log = [];
+        \\const makeIterable = (id, vals) => ({
+        \\  get [Symbol.iterator]() {
+        \\    log.push("get:" + id);
+        \\    return () => {
+        \\      log.push("open:" + id);
+        \\      let i = 0;
+        \\      return {
+        \\        next() {
+        \\          if (i < vals.length) return { value: vals[i++], done: false };
+        \\          return { value: undefined, done: true };
+        \\        },
+        \\        return() {
+        \\          log.push("close:" + id);
+        \\          return { value: undefined, done: true };
+        \\        }
+        \\      };
+        \\    };
+        \\  }
+        \\});
+        \\const it = Iterator.concat(makeIterable("A", [1, 2]), makeIterable("B", [3, 4]));
+        \\log.push("created");
+        \\log.push("v1:" + it.next().value);
+        \\it.return();
+        \\log.push("after:" + it.next().done);
+        \\print("log:" + log.join("|"));
+        \\
+        \\// Iterator.prototype.join closes receiver on separator or element toString throw
+        \\let sepClosed = false;
+        \\let gotNextOnSepThrow = false;
+        \\try {
+        \\  Iterator.prototype.join.call({
+        \\    get next() { gotNextOnSepThrow = true; return () => ({ done: true }); },
+        \\    return() { sepClosed = true; return {}; }
+        \\  }, { toString() { throw new Error("sep"); } });
+        \\} catch (e) {
+        \\  print("sepErr:" + e.message + ":" + sepClosed + ":" + gotNextOnSepThrow);
+        \\}
+        \\let elemClosed = false;
+        \\try {
+        \\  let n = 0;
+        \\  Iterator.prototype.join.call({
+        \\    next() { return n++ === 0 ? { done: false, value: { toString() { throw new Error("elem"); } } } : { done: true }; },
+        \\    return() { elemClosed = true; return {}; }
+        \\  });
+        \\} catch (e) {
+        \\  print("elemErr:" + e.message + ":" + elemClosed);
+        \\}
+    ,
+        \\empty:
+        \\chain:1-2-3-4---5
+        \\defaultSep:a,,b,,c
+        \\nullSep:xnully
+        \\log:get:A|get:B|created|open:A|v1:1|close:A|after:true
+        \\sepErr:sep:true:false
+        \\elemErr:elem:true
         \\
     );
 }

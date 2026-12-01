@@ -655,6 +655,8 @@ pub const CoroutineVTable = struct {
     shrink: *const fn (engine: *anyopaque) void,
     destroy: *const fn (engine: *anyopaque) void,
     @"resume": *const anyopaque,
+    /// Optional VM fast-path resume when a direct `yield*` delegate generator finishes or throws.
+    delegate_resume: ?*const anyopaque = null,
 };
 
 pub const Coroutine = struct {
@@ -680,13 +682,47 @@ pub const ResumeMode = enum { next, throw, @"return" };
 /// A queued `next`/`throw`/`return` call on an async generator (D68).
 pub const AsyncGenRequest = struct { mode: ResumeMode, value: Value, promise: *Object };
 
-/// A generator object's state (D67). `co` is null once completed. An async generator
-/// (D68) also owns its FIFO request queue, allocated through the heap allocator.
+/// Deferred start state for a simple sync VM generator (`code[0] == Op.generator_start`):
+/// avoids allocating a `Coroutine` and heap `Vm` until the generator actually suspends at `yield`.
+pub const LazyGenStart = struct {
+    pub const max_args = 3;
+    closure: *Closure,
+    first_step: *const anyopaque,
+    this_val: Value = .undefined,
+    args: [max_args]Value = .{ .undefined, .undefined, .undefined },
+    argc: u8,
+    has_this: bool,
+};
+
+pub const GeneratorExtra = union(enum) {
+    none,
+    lazy: LazyGenStart,
+    async_queue: std.ArrayList(AsyncGenRequest),
+};
+
+/// A generator object's state (D67). `co` is null once completed (or before first yield
+/// when started lazily via `extra.lazy`). An async generator (D68) owns its FIFO request
+/// queue in `extra.async_queue`, allocated through the heap allocator.
 pub const GeneratorState = struct {
     co: ?*Coroutine,
+    /// Active inner sync generator when suspended inside `yield*` (allows bypassing this
+    /// generator's VM on `.next()` until the inner generator returns or throws).
+    delegate: ?*Object = null,
     state: enum { suspended_start, suspended_yield, executing, awaiting_return, completed } = .suspended_start,
     is_async: bool = false,
-    queue: std.ArrayList(AsyncGenRequest) = .empty,
+    extra: GeneratorExtra = .none,
+
+    pub fn asyncQueue(self: *GeneratorState) *std.ArrayList(AsyncGenRequest) {
+        if (self.extra != .async_queue) self.extra = .{ .async_queue = .empty };
+        return &self.extra.async_queue;
+    }
+
+    pub fn asyncQueueItems(self: *const GeneratorState) []const AsyncGenRequest {
+        return switch (self.extra) {
+            .async_queue => |q| q.items,
+            else => &.{},
+        };
+    }
 };
 
 pub const PromiseReaction = union(enum) {
@@ -1556,9 +1592,18 @@ pub const Heap = struct {
                 },
                 .generator => |g| {
                     if (g.co) |co| RememberedScan.child(&scan, &co.obj);
-                    for (g.queue.items) |rq| {
-                        visitValue(rq.value, &scan, RememberedScan.child);
-                        RememberedScan.child(&scan, &rq.promise.obj);
+                    if (g.delegate) |d| RememberedScan.child(&scan, &d.obj);
+                    switch (g.extra) {
+                        .none => {},
+                        .lazy => |*lz| {
+                            RememberedScan.child(&scan, &lz.closure.obj);
+                            if (lz.has_this) visitValue(lz.this_val, &scan, RememberedScan.child);
+                            for (lz.args[0..lz.argc]) |av| visitValue(av, &scan, RememberedScan.child);
+                        },
+                        .async_queue => |q| for (q.items) |rq| {
+                            visitValue(rq.value, &scan, RememberedScan.child);
+                            RememberedScan.child(&scan, &rq.promise.obj);
+                        },
                     }
                 },
                 .module_namespace => |ns| for (ns.entries) |e| {
@@ -2064,10 +2109,21 @@ pub const Heap = struct {
         return o;
     }
 
+    /// A sync generator object started lazily without an eager `Coroutine` or `Vm`.
+    pub fn newLazyGenerator(h: *Heap, proto: ?*Object, lazy: LazyGenStart) Error!*Object {
+        const state = h.allocator().create(GeneratorState) catch |e| return h.failed(e);
+        errdefer h.allocator().destroy(state);
+        state.* = .{ .co = null, .is_async = false, .extra = .{ .lazy = lazy } };
+        const o = try h.newObjectRaw(proto);
+        o.kind = .{ .generator = state }; // a new object is young: no barrier
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.generator, @sizeOf(Object) + @sizeOf(GeneratorState) + 2 * per_allocation_overhead);
+        return o;
+    }
+
     /// Appends a request to async generator `gen`'s queue (D68), with the write barrier.
     pub fn pushAsyncGenRequest(h: *Heap, gen: *Object, rq: AsyncGenRequest) Error!void {
         const g = gen.kind.generator;
-        g.queue.append(h.allocator(), rq) catch |e| return h.failed(e);
+        g.asyncQueue().append(h.allocator(), rq) catch |e| return h.failed(e);
         h.barrier(&gen.obj, null, rq.value);
         h.barrierObj(&gen.obj, &rq.promise.obj);
     }
@@ -3339,7 +3395,7 @@ pub const Heap = struct {
                     },
                     .iterator => {},
                     .generator => |g| {
-                        g.queue.deinit(h.allocator());
+                        if (g.extra == .async_queue) g.extra.async_queue.deinit(h.allocator());
                         h.allocator().destroy(g);
                     },
                     .promise => |*pr| pr.deinitReactions(h.allocator()),
@@ -3629,9 +3685,18 @@ pub fn forEachChild(obj: *Obj, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *
                 },
                 .generator => |g| {
                     if (g.co) |co| visit(ctx, &co.obj);
-                    for (g.queue.items) |rq| {
-                        visitValue(rq.value, ctx, visit);
-                        visit(ctx, &rq.promise.obj);
+                    if (g.delegate) |d| visit(ctx, &d.obj);
+                    switch (g.extra) {
+                        .none => {},
+                        .lazy => |*lz| {
+                            visit(ctx, &lz.closure.obj);
+                            if (lz.has_this) visitValue(lz.this_val, ctx, visit);
+                            for (lz.args[0..lz.argc]) |av| visitValue(av, ctx, visit);
+                        },
+                        .async_queue => |q| for (q.items) |rq| {
+                            visitValue(rq.value, ctx, visit);
+                            visit(ctx, &rq.promise.obj);
+                        },
                     }
                 },
                 .proxy => |px| {

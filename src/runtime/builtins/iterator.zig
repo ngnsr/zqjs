@@ -1010,7 +1010,7 @@ pub fn getIterator(rt: *Runtime, iterable: Value) Error!*Object {
                 (obj.proto != null and obj.proto.?.proto == r.generator_prototype and obj.proto.?.props.count() == 0)) and
             hasUnmodifiedGeneratorIterator(r))
         {
-            return rt.heap.newCustomIterator(r.iterator_prototype, iterable, Value.fromNative(&generator_next));
+            return obj;
         }
     }
 
@@ -1057,6 +1057,17 @@ pub fn makePairArray(rt: *Runtime, a: Value, b: Value) Error!Value {
 }
 
 pub fn iteratorNextVal(rt: *Runtime, iter: *Object) Error!?Value {
+    if (iter.kind == .generator) {
+        var root_buf = [_]Value{Value.fromObject(iter)};
+        var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
+        try roots.register(rt);
+        defer roots.unregister(rt);
+        return switch (try coroutine.resumeGeneratorUnboxed(rt, iter, .next, .undefined)) {
+            .yielded => |v| v,
+            .returned => null,
+            .raw_yield => |res| iteratorUnpackResult(rt, res),
+        };
+    }
     const it = &iter.kind.iterator;
     if (it.done) return null;
     switch (it.kind) {
@@ -1215,15 +1226,18 @@ pub fn iteratorNextVal(rt: *Runtime, iter: *Object) Error!?Value {
 }
 
 pub fn iteratorClose(rt: *Runtime, iter: *Object, is_throw: bool) Error!void {
-    const it = &iter.kind.iterator;
-    if (it.done) return;
-    const is_custom = it.kind == .custom;
-    const target: Value = if (is_custom) it.target else Value.fromObject(iter);
-    if (is_custom) {
-        it.done = true;
-        it.target = .undefined;
-        it.next_method = .undefined;
-    }
+    const target: Value = if (iter.kind == .generator) Value.fromObject(iter) else blk: {
+        const it = &iter.kind.iterator;
+        if (it.done) return;
+        const is_custom = it.kind == .custom;
+        const t: Value = if (is_custom) it.target else Value.fromObject(iter);
+        if (is_custom) {
+            it.done = true;
+            it.target = .undefined;
+            it.next_method = .undefined;
+        }
+        break :blk t;
+    };
 
     const saved_ex = if (is_throw) rt.exception else null;
     const saved_tv = if (is_throw) rt.thrown_value else null;
@@ -1305,15 +1319,39 @@ pub const YieldStarStep = struct {
 };
 
 pub fn yieldStarStep(rt: *Runtime, iter: *Object, received: Value, mode: coroutine.ResumeMode) Error!YieldStarStep {
-    if (iter.kind != .iterator) return rt.bug("yield* on a non-iterator");
-    const it = &iter.kind.iterator;
-    const inner: Value = if (it.kind == .custom) it.target else Value.fromObject(iter);
+    if (iter.kind == .generator) {
+        if (iter.kind.generator.is_async) return rt.bug("sync yield* on an async generator");
+        if (mode == .next) {
+            var root_buf = [_]Value{ Value.fromObject(iter), received };
+            var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
+            try roots.register(rt);
+            defer roots.unregister(rt);
+            return switch (try coroutine.resumeGeneratorUnboxed(rt, iter, .next, received)) {
+                .yielded => |v| blk: {
+                    const out = try yieldStarEmitValue(rt, v);
+                    coroutine.setLastYieldDelegate(iter);
+                    break :blk out;
+                },
+                .raw_yield => |res| blk: {
+                    coroutine.clearLastYieldUnboxed();
+                    coroutine.setLastYieldDelegate(iter);
+                    break :blk .{ .value = res, .kind = .yield };
+                },
+                .returned => |v| .{ .value = v, .kind = .done },
+            };
+        }
+    } else if (iter.kind != .iterator) {
+        return rt.bug("yield* on a non-iterator");
+    }
+    const is_gen = iter.kind == .generator;
+    const inner: Value = if (is_gen) Value.fromObject(iter) else if (iter.kind.iterator.kind == .custom) iter.kind.iterator.target else Value.fromObject(iter);
     var root_buf = [_]Value{ Value.fromObject(iter), received, .undefined, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
 
     if (mode == .next) {
+        const it = &iter.kind.iterator;
         if (it.kind != .custom) {
             if (try iteratorNextVal(rt, iter)) |v| return yieldStarEmitValue(rt, v);
             return .{ .value = .undefined, .kind = .done };
@@ -1345,7 +1383,7 @@ pub fn yieldStarStep(rt: *Runtime, iter: *Object, received: Value, mode: corouti
     }
 
     const method_fn: Value = switch (mode) {
-        .next => if (it.kind == .custom) it.next_method else Value.fromNative(&iterator_next),
+        .next => if (iter.kind.iterator.kind == .custom) iter.kind.iterator.next_method else Value.fromNative(&iterator_next),
         .throw, .@"return" => try object.get(rt, inner, try object.named(rt, if (mode == .throw) "throw" else "return")),
     };
     root_buf[2] = method_fn;
@@ -1595,15 +1633,15 @@ fn asyncFromSync(rt: *Runtime, this: Value, args: []const Value, comptime mode: 
 }
 
 fn asyncFromSyncStep(rt: *Runtime, p: *Object, rec: *Object, args: []const Value, comptime mode: coroutine.ResumeMode) Error!void {
-    const it = &rec.kind.iterator;
-    const sync_iter: Value = if (it.kind == .custom) it.target else Value.fromObject(rec);
+    const is_gen = rec.kind == .generator;
+    const sync_iter: Value = if (is_gen) Value.fromObject(rec) else if (rec.kind.iterator.kind == .custom) rec.kind.iterator.target else Value.fromObject(rec);
     var root_buf = [_]Value{ Value.fromObject(rec), sync_iter, .undefined, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
     const res: Value = switch (mode) {
         .next => blk: {
-            const next_fn: Value = if (it.kind == .custom) it.next_method else Value.fromNative(&iterator_next);
+            const next_fn: Value = if (is_gen) Value.fromNative(&generator_next) else if (rec.kind.iterator.kind == .custom) rec.kind.iterator.next_method else Value.fromNative(&iterator_next);
             if (!next_fn.isFunction()) return rt.throw(.TypeError, &.{.{ .ascii = "iterator.next is not a function" }});
             break :blk try rt.callCallable(next_fn, sync_iter, args[0..@min(args.len, 1)]);
         },

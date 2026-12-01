@@ -549,6 +549,8 @@ pub const Vm = struct {
     const CoroAction = union(enum) {
         start,
         @"resume": struct { val: Value, mode: coroutine.ResumeMode },
+        delegate_done: Value,
+        delegate_throw,
     };
 
     noinline fn startAsyncFromVm(vm: *Vm, c: *const Closure, this: ?Value, args: []const Value) Error!Value {
@@ -570,11 +572,87 @@ pub const Vm = struct {
     /// Every `is_async` call lands here: async functions and generators (D67).
     noinline fn startAsync(rt: *Runtime, caller_vm: ?*Vm, c: *const Closure, this: ?Value, args: []const Value) Error!Value {
         @branchHint(.cold);
-        const ctx: StartAsyncCtx = .{ .rt = rt, .caller_vm = caller_vm, .c = c, .this = this, .args = args };
         const p: *const Proto = @ptrCast(@alignCast(c.impl.vm.proto));
-        if (p.is_generator)
+        if (p.is_generator) {
+            if (!p.is_async_generator and p.code.len > 0 and p.code[0] == @backingInt(Op.generator_start) and args.len <= heap.LazyGenStart.max_args) {
+                return coroutine.startLazyGenerator(rt, @constCast(c), this, args, runLazyVmFirstStep);
+            }
+            const ctx: StartAsyncCtx = .{ .rt = rt, .caller_vm = caller_vm, .c = c, .this = this, .args = args };
             return coroutine.startGenerator(rt, &coro_vtable, Value.fromClosure(c), p.is_async_generator, ctx, createAndRunCoro);
+        }
+        const ctx: StartAsyncCtx = .{ .rt = rt, .caller_vm = caller_vm, .c = c, .this = this, .args = args };
         return coroutine.start(rt, &coro_vtable, ctx, createAndRunCoro);
+    }
+
+    fn runLazyVmFirstStep(rt: *Runtime, lazy: *const heap.LazyGenStart, out_co: *?*heap.Coroutine) Error!coroutine.Outcome {
+        const scratch: ?*NestedScratch = if (!build_options.stack_stress) try ensureNestedScratch(rt) else null;
+        var vm = try Vm.initCall(rt, lazy.closure, if (lazy.has_this) lazy.this_val else null, lazy.args[0..lazy.argc]);
+        var moved_to_co = false;
+        defer if (!moved_to_co) {
+            if (scratch) |s| {
+                if (s.frames.capacity == 0 and vm.frames.capacity > 0) {
+                    if (vm.chain) |cx| if (cx.active) {
+                        cx.call_depth -= @intCast(vm.frames.items.len);
+                    };
+                    vm.chain = null;
+                    vm.frames.clearRetainingCapacity();
+                    s.frames = vm.frames;
+                    vm.frames = .empty;
+                }
+                if (s.locals.len == 0 and vm.locals.len > 0) {
+                    s.locals = vm.locals;
+                    vm.locals = &.{};
+                }
+                if (s.stack.len == 0 and vm.stack.len > 0) {
+                    s.stack = vm.stack;
+                    vm.stack = &.{};
+                }
+            }
+            vm.deinit();
+        };
+        vm.pc = Op.generator_start.size();
+        const outcome = try runCoroVm(&vm, null, .start);
+        if (outcome == .yielded) {
+            try rt.addRoots(vm.roots());
+            const co = rt.heap.newCoroutine(null, &coro_vtable) catch |e| {
+                rt.removeRoots(&vm);
+                return e;
+            };
+            rt.removeRoots(&vm);
+            const vm_ptr = rt.gpa.create(Vm) catch return rt.heap.failed(error.OutOfMemory);
+            if (scratch != null and vm.frames.items.len == 1) {
+                // Keep NestedScratch warm by copying only the exact live frame/locals/stack
+                // into the suspended coroutine VM (avoids steal -> shrink-realloc -> re-malloc thrash).
+                const gpa = rt.gpa;
+                const f = vm.frames.items[0];
+                const need_locals = f.proto.slot_count;
+                const need_stack = @max(vm.sp, f.argc + f.proto.max_stack);
+                var new_frames: std.ArrayList(Frame) = .empty;
+                errdefer {
+                    new_frames.deinit(gpa);
+                    gpa.destroy(vm_ptr);
+                }
+                new_frames.ensureTotalCapacityPrecise(gpa, 1) catch return rt.heap.failed(error.OutOfMemory);
+                new_frames.appendAssumeCapacity(f);
+                const new_locals = gpa.alloc(Slot, need_locals) catch return rt.heap.failed(error.OutOfMemory);
+                errdefer gpa.free(new_locals);
+                const new_stack = gpa.alloc(Value, need_stack) catch return rt.heap.failed(error.OutOfMemory);
+                @memcpy(new_locals[0..vm.locals_len], vm.locals[0..vm.locals_len]);
+                @memcpy(new_stack[0..vm.sp], vm.stack[0..vm.sp]);
+                vm_ptr.* = vm;
+                vm_ptr.frames = new_frames;
+                vm_ptr.locals = new_locals;
+                vm_ptr.stack = new_stack;
+                // `moved_to_co` stays false so `defer` returns vm's original buffers to `scratch`.
+            } else {
+                vm_ptr.* = vm;
+                moved_to_co = true;
+            }
+            co.engine = vm_ptr;
+            co.state = .running;
+            out_co.* = co;
+        }
+        return outcome;
     }
 
     fn createAndRunCoro(ctx: StartAsyncCtx, co: *heap.Coroutine) Error!coroutine.Outcome {
@@ -653,6 +731,23 @@ pub const Vm = struct {
                     vm.pc += Op.await.size();
                 }
             },
+            .delegate_done => |val| {
+                vm.awaited = .undefined;
+                std.debug.assert(vm.frame().proto.code[vm.pc] == @backingInt(Op.yield));
+                vm.pc += Op.yield.size();
+                std.debug.assert(vm.frame().proto.code[vm.pc] == @backingInt(Op.jump));
+                vm.pc += Op.jump.size();
+                if (vm.sp >= vm.stack.len) return vm.bug("stack overflow on yield* delegate done");
+                vm.stack[vm.sp] = val;
+                vm.sp += 1;
+            },
+            .delegate_throw => {
+                vm.awaited = .undefined;
+                vm.unwind(vm.pc) catch |ue| {
+                    if (ue == error.Thrown) return .threw;
+                    return ue;
+                };
+            },
         }
 
         const state = vm.runLoop(false, 0) catch |e| {
@@ -674,6 +769,11 @@ pub const Vm = struct {
     fn coroResume(eng: *anyopaque, val: Value, mode: coroutine.ResumeMode) Error!coroutine.Outcome {
         const vm: *Vm = @ptrCast(@alignCast(eng));
         return runCoroVm(vm, null, .{ .@"resume" = .{ .val = val, .mode = mode } });
+    }
+
+    fn coroDelegateResume(eng: *anyopaque, val: Value, is_throw: bool) Error!coroutine.Outcome {
+        const vm: *Vm = @ptrCast(@alignCast(eng));
+        return runCoroVm(vm, null, if (is_throw) .delegate_throw else .{ .delegate_done = val });
     }
 
     fn coroTrace(eng: *anyopaque, visit_ctx: *anyopaque, visit: *const fn (*anyopaque, *heap.Obj) void) void {
@@ -736,6 +836,7 @@ pub const Vm = struct {
         .shrink = coroShrink,
         .destroy = coroDestroy,
         .@"resume" = &coroResume,
+        .delegate_resume = &coroDelegateResume,
     };
 
     /// Runs to `halt` or the first error (M10.2a: dedicated continuous loop preserving
@@ -1812,7 +1913,7 @@ pub const Vm = struct {
             },
             .iter_next => {
                 const iter_val = try cache.peek(vm, 0);
-                if (!iter_val.isObject() or iter_val.asObject().kind != .iterator) return vm.bug("iter_next on non-iterator");
+                if (!iter_val.isObject() or (iter_val.asObject().kind != .iterator and iter_val.asObject().kind != .generator)) return vm.bug("iter_next on non-iterator");
                 cache.syncSp(vm);
                 const next_v = try builtins.iteratorNextVal(rt, iter_val.asObject());
                 vm.stack[cache.sp - 1] = next_v orelse .undefined;
@@ -2518,7 +2619,7 @@ pub const Vm = struct {
             },
             .iter_rest => {
                 const iter_val = try cache.peek(vm, 0);
-                if (!iter_val.isObject() or iter_val.asObject().kind != .iterator) return vm.bug("iter_rest on non-iterator");
+                if (!iter_val.isObject() or (iter_val.asObject().kind != .iterator and iter_val.asObject().kind != .generator)) return vm.bug("iter_rest on non-iterator");
                 const arr = try rt.heap.newArray((try builtins.realm(rt)).array_prototype);
                 var root_buf = [_]Value{ iter_val, Value.fromObject(arr) };
                 var val_roots: rt_mod.ValueRoots = .{ .values = &root_buf };
@@ -2653,7 +2754,7 @@ pub const Vm = struct {
             .yield_star_step => {
                 const iter_val = try cache.peek(vm, 2);
                 const mode_val = try cache.peek(vm, 0);
-                if (!iter_val.isObject() or iter_val.asObject().kind != .iterator or !mode_val.isNumber()) return vm.bug("yield_star_step operands");
+                if (!iter_val.isObject() or (iter_val.asObject().kind != .iterator and iter_val.asObject().kind != .generator) or !mode_val.isNumber()) return vm.bug("yield_star_step operands");
                 const mode: coroutine.ResumeMode = switch (@as(u32, @intFromFloat(mode_val.asNumber()))) {
                     0 => .next,
                     1 => .throw,
@@ -2720,7 +2821,7 @@ pub const Vm = struct {
             .iter_close, .iter_close_throw => {
                 const iter_val = try cache.peek(vm, 0);
                 if (!iter_val.isUndefined()) {
-                    if (!iter_val.isObject() or iter_val.asObject().kind != .iterator) return vm.bug("iter_close on non-iterator");
+                    if (!iter_val.isObject() or (iter_val.asObject().kind != .iterator and iter_val.asObject().kind != .generator)) return vm.bug("iter_close on non-iterator");
                     try builtins.iteratorClose(rt, iter_val.asObject(), op == .iter_close_throw);
                 }
                 try cache.drop(vm, 1);

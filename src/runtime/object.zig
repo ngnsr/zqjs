@@ -57,7 +57,10 @@ pub fn key(rt: *Runtime, v: Value) Error!Key {
             const a = try rt.heap.internAscii(s);
             return if (a.atom.?.index) |idx| .{ .index = idx } else .{ .atom = a };
         },
-        .string => |s| return keyUnits(rt, s.units),
+        .string => |s| {
+            if (s.atom) |meta| return if (meta.index) |i| .{ .index = i } else .{ .atom = @constCast(s) };
+            return keyUnits(rt, s.units);
+        },
         .symbol => |s| return .{ .symbol = @constCast(s) },
         .undefined, .null, .boolean => {
             var buf: ops.NumberBuf = undefined;

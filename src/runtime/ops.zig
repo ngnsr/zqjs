@@ -535,19 +535,28 @@ pub fn binary(rt: *Runtime, op: ast.BinaryOp, a_in: Value, b_in: Value) Error!Va
 }
 
 /// JS `typeof`: returns the type tag string for any value.
+/// Reuses per-runtime interned strings so hot `typeof x === "object"` checks never allocate.
 pub fn typeOf(rt: *Runtime, v: Value) Error!Value {
-    const s: []const u8 = switch (v.unpack()) {
-        .undefined => "undefined",
-        .null => "object",
-        .boolean => "boolean",
-        .number => "number",
-        .bigint => "bigint",
-        .string => "string",
-        .symbol => "symbol",
-        .native, .closure => "function",
-        .object => |o| if ((o.kind == .proxy and o.kind.proxy.is_callable) or o.builtin == .function_prototype) "function" else "object",
+    const idx: usize = switch (v.unpack()) {
+        .undefined => 0,
+        .null => 1,
+        .boolean => 2,
+        .number => 3,
+        .bigint => 4,
+        .string => 5,
+        .symbol => 6,
+        .native, .closure => 7,
+        .object => |o| if ((o.kind == .proxy and o.kind.proxy.is_callable) or o.builtin == .function_prototype) 7 else 1,
     };
-    return Value.fromString(try rt.heap.ascii(s));
+    if (rt.typeof_strings[idx]) |s| return Value.fromString(s);
+    return typeOfSlow(rt, idx);
+}
+
+noinline fn typeOfSlow(rt: *Runtime, idx: usize) Error!Value {
+    const names = [_][]const u8{ "undefined", "object", "boolean", "number", "bigint", "string", "symbol", "function" };
+    const s = try rt.heap.internAscii(names[idx]);
+    rt.typeof_strings[idx] = s;
+    return Value.fromString(s);
 }
 
 // ------------------------------------------------------------ Bitwise / ToInt32 / ToUint32

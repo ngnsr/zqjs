@@ -363,6 +363,7 @@ const Compiler = struct {
         // Exact-size slices, allocated before anything is moved out of the lists.
         const code = try gpa.dupe(u8, c.code.items);
         errdefer gpa.free(code);
+        try threadJumps(gpa, code);
         const consts = try gpa.dupe(Value, c.consts.items);
         errdefer gpa.free(consts);
         const names = try gpa.dupe([]const u8, c.names.items);
@@ -488,6 +489,70 @@ const Compiler = struct {
         std.mem.writeInt(u32, c.code.items[operand..][0..4], target, .little);
     }
 
+    /// Threads jumps whose target is an unconditional `jump` directly to the final destination,
+    /// only when the intermediate `jump` remains reachable by fallthrough (preserving zero
+    /// unreachable instructions) and without turning a backward jump into a forward jump
+    /// (preserving loop safepoint checks).
+    fn threadJumps(gpa: Allocator, code: []u8) Error!void {
+        if (code.len == 0) return;
+        const fallthrough = try gpa.alloc(bool, code.len);
+        defer gpa.free(fallthrough);
+        @memset(fallthrough, false);
+
+        var pc: usize = 0;
+        while (pc < code.len) {
+            const op: Op = @fromBackingInt(@intCast(code[pc]));
+            const next_pc = pc + op.size();
+            if (next_pc < code.len) {
+                switch (op) {
+                    .jump, .@"return", .throw, .halt => {},
+                    else => fallthrough[next_pc] = true,
+                }
+            }
+            pc = next_pc;
+        }
+
+        pc = 0;
+        while (pc < code.len) {
+            const op: Op = @fromBackingInt(@intCast(code[pc]));
+            const sz = op.size();
+            switch (op) {
+                .jump,
+                .jump_if_false,
+                .jump_if_true,
+                .lt_jump_if_false,
+                .le_jump_if_false,
+                .gt_jump_if_false,
+                .ge_jump_if_false,
+                .strict_eq_jump_if_false,
+                .strict_ne_jump_if_false,
+                .lt_local_const_jif,
+                .le_local_const_jif,
+                .strict_eq_local_const_jif,
+                .strict_ne_local_const_jif,
+                => {
+                    const orig_tgt = std.mem.readInt(u32, code[pc + 1 ..][0..4], .little);
+                    const was_back = orig_tgt <= pc;
+                    var tgt = orig_tgt;
+                    var hops: u8 = 0;
+                    while (hops < 16 and tgt < code.len and fallthrough[tgt]) : (hops += 1) {
+                        const top: Op = @fromBackingInt(@intCast(code[tgt]));
+                        if (top != .jump) break;
+                        const next_tgt = std.mem.readInt(u32, code[tgt + 1 ..][0..4], .little);
+                        if (next_tgt == tgt) break;
+                        if (was_back and next_tgt > pc) break;
+                        tgt = next_tgt;
+                    }
+                    if (tgt != orig_tgt) {
+                        std.mem.writeInt(u32, code[pc + 1 ..][0..4], tgt, .little);
+                    }
+                },
+                else => {},
+            }
+            pc += sz;
+        }
+    }
+
     // ---- pools
 
     fn constant(c: *Compiler, v: Value) Error!u32 {
@@ -589,7 +654,7 @@ const Compiler = struct {
         // At a function's top-level body (`is_fn_body`), `enterCall`/`initLocalsSlow` already
         // zeroed all non-parameter slots to `.uninit`, so every non-captured `clear_local` is dead.
         var skip_clear_prefix: usize = 0;
-        if (!is_fn_body and c.controls.items.len > 0) {
+        if (!is_fn_body and (c.controls.items.len > 0 or c.function > 0)) {
             var has_hoisted = false;
             for (stmts) |s| switch (s.data) {
                 .function, .class => {
@@ -825,6 +890,10 @@ const Compiler = struct {
             .block => |stmts| return c.statements(stmts, s.span),
             .@"return" => |v| {
                 if (v) |e| {
+                    if (!c.is_async_generator and !c.hasReturnCleanup() and e.data == .conditional) {
+                        try c.compileReturnConditional(e.data.conditional);
+                        return false;
+                    }
                     try c.expr(e);
                     if (c.is_async_generator) try c.emit(.await, &.{}); // D68
                 } else try c.emit(.push_undefined, &.{});
@@ -1175,6 +1244,41 @@ const Compiler = struct {
         c.depth = base;
     }
 
+    fn hasReturnCleanup(c: *const Compiler) bool {
+        for (c.controls.items) |ctrl| switch (ctrl) {
+            .finally_body, .finally_region, .iter_cleanup => return true,
+            .loop => |l| if (l.iter_slot != null) return true,
+            .@"switch", .label => {},
+        };
+        return false;
+    }
+
+    fn compileReturnConditional(c: *Compiler, cond: @FieldType(ast.Expr.Data, "conditional")) Error!void {
+        var to_else: std.ArrayList(u32) = .empty;
+        defer to_else.deinit(c.s.gpa);
+        try c.compileJumpIfFalse(cond.cond, &to_else);
+        const saved_init = c.init_slots;
+        const saved_span = c.span;
+        c.span = cond.then_expr.span;
+        if (cond.then_expr.data == .conditional) {
+            try c.compileReturnConditional(cond.then_expr.data.conditional);
+        } else {
+            try c.expr(cond.then_expr);
+            try c.emit(.@"return", &.{});
+        }
+        c.init_slots = saved_init;
+        c.patchAll(to_else.items, c.here());
+        c.span = cond.else_expr.span;
+        if (cond.else_expr.data == .conditional) {
+            try c.compileReturnConditional(cond.else_expr.data.conditional);
+        } else {
+            try c.expr(cond.else_expr);
+            try c.emit(.@"return", &.{});
+        }
+        c.span = saved_span;
+        c.init_slots = saved_init;
+    }
+
     fn emitReturn(c: *Compiler) Error!void {
         var i = c.controls.items.len;
         while (i > 0) {
@@ -1496,22 +1600,43 @@ const Compiler = struct {
         defer c.s.gpa.free(case_jumps);
 
         var default_idx: ?usize = null;
+        var last_test_idx: ?usize = null;
         for (sw.cases, 0..) |cs, i| {
-            if (cs.test_expr) |te| {
-                try c.emit(.dup, &.{});
-                try c.expr(te);
-                try c.emit(.strict_eq, &.{});
-                const to_next = try c.jumpForward(.jump_if_false);
-                try c.emit(.pop, &.{});
-                case_jumps[i] = try c.jumpForward(.jump);
-                c.patch(to_next, c.here());
-                c.depth += 1; // `to_next` bypassed `pop`, so `disc` is still on the stack
+            if (cs.test_expr != null) {
+                last_test_idx = i;
             } else {
                 default_idx = i;
             }
         }
-        try c.emit(.pop, &.{});
-        const no_match_jump = try c.jumpForward(.jump);
+
+        var no_match_jump: ?u32 = null;
+        var fallthrough_last = false;
+        if (last_test_idx) |last_idx| {
+            fallthrough_last = for (sw.cases[0..last_idx]) |cs| {
+                if (cs.test_expr == null or cs.body.len > 0) break false;
+            } else true;
+
+            for (sw.cases, 0..) |cs, i| {
+                const te = cs.test_expr orelse continue;
+                if (i == last_idx) {
+                    try c.expr(te);
+                    no_match_jump = try c.jumpForward(.strict_eq_jump_if_false);
+                    if (!fallthrough_last) {
+                        case_jumps[i] = try c.jumpForward(.jump);
+                    }
+                } else {
+                    try c.emit(.dup, &.{});
+                    try c.expr(te);
+                    const to_next = try c.jumpForward(.strict_eq_jump_if_false);
+                    try c.emit(.pop, &.{});
+                    case_jumps[i] = try c.jumpForward(.jump);
+                    c.patch(to_next, c.here());
+                    c.depth += 1; // `to_next` bypassed `pop`, so `disc` is still on the stack
+                }
+            }
+        } else {
+            try c.emit(.pop, &.{});
+        }
 
         var switch_breaks: std.ArrayList(u32) = .empty;
         defer switch_breaks.deinit(c.s.gpa);
@@ -1523,18 +1648,28 @@ const Compiler = struct {
         for (sw.cases, 0..) |cs, i| {
             c.init_slots = switch_init;
             if (cs.test_expr != null) {
-                c.patch(case_jumps[i], c.here());
-            } else {
-                c.patch(no_match_jump, c.here());
+                if (!(fallthrough_last and i == last_test_idx.?)) {
+                    c.patch(case_jumps[i], c.here());
+                }
+            } else if (no_match_jump) |j| {
+                c.patch(j, c.here());
             }
+            const is_last_clause = (i + 1 == sw.cases.len);
             var clause_completes = true;
-            for (cs.body) |s| {
-                if (clause_completes) clause_completes = try c.stmt(s);
+            for (cs.body, 0..) |s, si| {
+                if (clause_completes) {
+                    if (is_last_clause and si + 1 == cs.body.len and s.data == .@"break" and s.data.@"break" == null) {
+                        break;
+                    }
+                    clause_completes = try c.stmt(s);
+                }
             }
             last_completes = clause_completes;
         }
         c.init_slots = switch_init;
-        if (default_idx == null) c.patch(no_match_jump, c.here());
+        if (default_idx == null) {
+            if (no_match_jump) |j| c.patch(j, c.here());
+        }
         for (switch_breaks.items) |j| c.patch(j, c.here());
         return (default_idx == null) or (switch_breaks.items.len > 0) or last_completes;
     }

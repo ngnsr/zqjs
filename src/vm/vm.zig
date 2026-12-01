@@ -208,6 +208,34 @@ pub const Vm = struct {
     /// promoted to the old generation, so subsequent minor GCs can skip walking it.
     proto_promoted: bool = false,
 
+    const NestedScratch = struct {
+        frames: std.ArrayList(Frame) = .empty,
+        locals: []Slot = &.{},
+        stack: []Value = &.{},
+
+        fn deinitOpaque(gpa: std.mem.Allocator, ptr: *anyopaque) void {
+            const self: *NestedScratch = @ptrCast(@alignCast(ptr));
+            self.frames.deinit(gpa);
+            if (self.locals.len > 0) gpa.free(self.locals);
+            if (self.stack.len > 0) gpa.free(self.stack);
+            gpa.destroy(self);
+        }
+    };
+
+    fn getNestedScratch(rt: *Runtime) ?*NestedScratch {
+        if (rt.vm_scratch) |p| return @ptrCast(@alignCast(p));
+        return null;
+    }
+
+    fn ensureNestedScratch(rt: *Runtime) error{OutOfMemory}!*NestedScratch {
+        if (rt.vm_scratch) |p| return @ptrCast(@alignCast(p));
+        const s = try rt.gpa.create(NestedScratch);
+        s.* = .{};
+        rt.vm_scratch = s;
+        rt.vm_scratch_deinit = NestedScratch.deinitOpaque;
+        return s;
+    }
+
     inline fn enterDepthScope(vm: *Vm) void {
         if (vm.chain) |cx| {
             const cur_frames: u32 = @intCast(vm.frames.items.len);
@@ -292,9 +320,28 @@ pub const Vm = struct {
             rt.prop_ic = null;
         };
         var vm: Vm = .{ .rt = rt, .nested = true, .frame_limit = rt.limits.max_call_depth };
+        if (!build_options.stack_stress) {
+            if (getNestedScratch(rt)) |s| {
+                if (s.frames.capacity > 0) {
+                    vm.frames = s.frames;
+                    vm.frames.clearRetainingCapacity();
+                    s.frames = .empty;
+                }
+                if (s.locals.len > 0) {
+                    vm.locals = s.locals;
+                    s.locals = &.{};
+                }
+                if (s.stack.len > 0) {
+                    vm.stack = s.stack;
+                    s.stack = &.{};
+                }
+            }
+        }
         errdefer vm.deinit();
-        try vm.reserveWithExtra(callee, argc);
-        try vm.frames.ensureTotalCapacity(rt.gpa, 1);
+        if (build_options.stack_stress or callee.slot_count > vm.locals.len or @as(usize, argc) + callee.max_stack > vm.stack.len) {
+            try vm.reserveWithExtra(callee, argc);
+        }
+        if (vm.frames.capacity == 0) try vm.frames.ensureTotalCapacity(rt.gpa, 1);
         if (argc > 0) @memcpy(vm.stack[0..argc], args);
         vm.sp = argc;
         vm.initLocals(callee, args);
@@ -319,10 +366,60 @@ pub const Vm = struct {
     }
 
     /// Invokes a VM closure from inside a built-in native via Model B nested VM execution (M16.1).
+    /// Fast-paths trivial private-field getters (`get x() { return this.#x; }`) without entering `runLoop`.
     fn callFromBuiltin(ctx: *anyopaque, c: *const Closure, this: ?Value, args: []const Value) Error!Value {
         const vm: *Vm = @ptrCast(@alignCast(ctx));
+        const rt = vm.rt;
+        if (!op_profile.enabled and !rt.heap.collect_always and args.len == 0 and c.impl == .vm) {
+            if (this) |t| {
+                if (t.isObject()) {
+                    const callee: *const Proto = @ptrCast(@alignCast(c.impl.vm.proto));
+                    if (!callee.is_async and !callee.is_class_constructor and !callee.is_arrow and callee.code.len >= 16) {
+                        const code = callee.code;
+                        if (code[0] == @backingInt(Op.push_this) and
+                            code[1] == @backingInt(Op.get_capture) and
+                            code[10] == @backingInt(Op.get_private) and
+                            code[15] == @backingInt(Op.@"return"))
+                        {
+                            const cap_idx = std.mem.readInt(u32, code[2..6], .little);
+                            const name_idx = std.mem.readInt(u32, code[11..15], .little);
+                            const cells = c.impl.vm.captures;
+                            if (cap_idx < cells.len and name_idx < callee.name_atoms.len and rt.steps + 4 <= rt.max_steps) {
+                                if (cells[cap_idx].value) |brand_val| {
+                                    const atom = callee.name_atoms[name_idx];
+                                    if (fastGetPrivate(rt, callee, 10, t, brand_val, atom).asOpt()) |val| {
+                                        rt.steps += 4;
+                                        return val;
+                                    }
+                                    if (brand_val.isClosure()) {
+                                        if (rt.heap.objectPrivateProps(t.asObject())) |pp| {
+                                            if (pp.getIndex(.{ .brand = @constCast(brand_val.asClosure()), .name = atom })) |idx| {
+                                                const prop = pp.values()[idx];
+                                                if (!prop.is_accessor) {
+                                                    t.asObject().obj.checkLive();
+                                                    heap.checkValue(prop.value);
+                                                    if (idx <= std.math.maxInt(u16)) {
+                                                        insertPropIc(rt, callee, 10, .{
+                                                            .atom_addr = @intFromPtr(atom),
+                                                            .slot = @intCast(idx),
+                                                            .kind = 25,
+                                                        });
+                                                    }
+                                                    rt.steps += 4;
+                                                    return prop.value;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         vm.syncChainDepth();
-        return callNested(vm.rt, vm, c, this, args, false, null, .undefined);
+        return callNested(rt, vm, c, this, args, false, null, .undefined);
     }
 
     fn constructFromBuiltin(ctx: *anyopaque, c: *const Closure, args: []const Value, new_target: Value) Error!Value {
@@ -403,8 +500,30 @@ pub const Vm = struct {
         if (rt.exec_ctx.budget_fault != null) return rt.limit(.steps);
         if (rt.exec_ctx.call_depth >= rt.limits.max_call_depth) return rt.limit(.call_depth);
 
+        const scratch: ?*NestedScratch = if (!build_options.stack_stress) try ensureNestedScratch(rt) else null;
         var nested = try Vm.initCallEx(rt, c, this, args, is_construct, construct_instance, new_target);
-        defer nested.deinit();
+        defer {
+            if (scratch) |s| {
+                if (s.frames.capacity == 0 and nested.frames.capacity > 0) {
+                    if (nested.chain) |cx| if (cx.active) {
+                        cx.call_depth -= @intCast(nested.frames.items.len);
+                    };
+                    nested.chain = null;
+                    nested.frames.clearRetainingCapacity();
+                    s.frames = nested.frames;
+                    nested.frames = .empty;
+                }
+                if (s.locals.len == 0 and nested.locals.len > 0) {
+                    s.locals = nested.locals;
+                    nested.locals = &.{};
+                }
+                if (s.stack.len == 0 and nested.stack.len > 0) {
+                    s.stack = nested.stack;
+                    nested.stack = &.{};
+                }
+            }
+            nested.deinit();
+        }
         nested.chain = &rt.exec_ctx;
         rt.exec_ctx.call_depth += 1;
         try rt.exec_ctx.vms.append(rt.gpa, nested.roots());
@@ -1923,6 +2042,36 @@ pub const Vm = struct {
     noinline fn executeCold(vm: *Vm, op: Op, pc: u32, next: u32) Error!bool {
         @branchHint(.cold);
         const rt = vm.rt;
+        if (op == .get_private) {
+            const f = vm.frame();
+            const sp = vm.sp;
+            if (sp - f.stack_base >= 2) {
+                const p = f.proto;
+                const name_idx = std.mem.readInt(u32, p.code[pc + 1 ..][0..4], .little);
+                if (name_idx < p.name_atoms.len) {
+                    if (fastGetPrivate(rt, p, pc, vm.stack[sp - 2], vm.stack[sp - 1], p.name_atoms[name_idx]).asOpt()) |r| {
+                        vm.stack[sp - 2] = r;
+                        vm.sp = sp - 1;
+                        return false;
+                    }
+                }
+            }
+        } else if (op == .set_private) {
+            const f = vm.frame();
+            const sp = vm.sp;
+            if (sp - f.stack_base >= 3) {
+                const p = f.proto;
+                const name_idx = std.mem.readInt(u32, p.code[pc + 1 ..][0..4], .little);
+                if (name_idx < p.name_atoms.len) {
+                    const v = vm.stack[sp - 2];
+                    if (fastSetPrivate(rt, p, pc, vm.stack[sp - 3], vm.stack[sp - 1], p.name_atoms[name_idx], v)) {
+                        vm.stack[sp - 3] = v;
+                        vm.sp = sp - 2;
+                        return false;
+                    }
+                }
+            }
+        }
         var cache = FrameCache.fromVm(vm, pc);
         const p = cache.p;
         switch (op) {
@@ -2089,8 +2238,31 @@ pub const Vm = struct {
                 const brand_val = try cache.peek(vm, 0);
                 const obj = try cache.peek(vm, 1);
                 if (!brand_val.isClosure()) return vm.bug("get_private expects brand closure");
-                const name_str = (try vm.nameKey(cache.operand(0))).atom;
-                const r = try object.getPrivate(rt, obj, brand_val.asClosure(), name_str);
+                const brand = @constCast(brand_val.asClosure());
+                const atom = (try vm.nameKey(cache.operand(0))).atom;
+                const r: Value = blk: {
+                    if (obj.isObject()) {
+                        const o = obj.asObject();
+                        if (rt.heap.objectPrivateProps(o)) |pp| {
+                            if (pp.getIndex(.{ .brand = brand, .name = atom })) |idx| {
+                                const prop = pp.values()[idx];
+                                if (!prop.is_accessor) {
+                                    o.obj.checkLive();
+                                    heap.checkValue(prop.value);
+                                    if (idx <= std.math.maxInt(u16)) {
+                                        insertPropIc(rt, p, pc, .{
+                                            .atom_addr = @intFromPtr(atom),
+                                            .slot = @intCast(idx),
+                                            .kind = 25,
+                                        });
+                                    }
+                                    break :blk prop.value;
+                                }
+                            }
+                        }
+                    }
+                    break :blk try object.getPrivate(rt, obj, brand, atom);
+                };
                 try cache.drop(vm, 1);
                 (try cache.top(vm)).* = r;
             },
@@ -2100,8 +2272,29 @@ pub const Vm = struct {
                 const v = try cache.peek(vm, 1);
                 const obj = try cache.peek(vm, 2);
                 if (!brand_val.isClosure()) return vm.bug("set_private expects brand closure");
-                const name_str = (try vm.nameKey(cache.operand(0))).atom;
-                try object.setPrivate(rt, obj, brand_val.asClosure(), name_str, v);
+                const brand = @constCast(brand_val.asClosure());
+                const atom = (try vm.nameKey(cache.operand(0))).atom;
+                var done = false;
+                if (obj.isObject()) {
+                    const o = obj.asObject();
+                    if (rt.heap.objectPrivateProps(o)) |pp| {
+                        if (pp.getIndex(.{ .brand = brand, .name = atom })) |idx| {
+                            const prop = &pp.values()[idx];
+                            if (!prop.is_accessor and prop.writable) {
+                                rt.heap.storePrivateSlot(o, pp, idx, v);
+                                if (idx <= std.math.maxInt(u16)) {
+                                    insertPropIc(rt, p, pc, .{
+                                        .atom_addr = @intFromPtr(atom),
+                                        .slot = @intCast(idx),
+                                        .kind = 25,
+                                    });
+                                }
+                                done = true;
+                            }
+                        }
+                    }
+                }
+                if (!done) try object.setPrivate(rt, obj, brand, atom, v);
                 try cache.drop(vm, 2);
                 (try cache.top(vm)).* = v;
             },
@@ -2179,13 +2372,31 @@ pub const Vm = struct {
                 cache.sp = base + 1;
             },
             .super_get_prop => {
-                cache.syncSp(vm);
                 const this_val = try vm.requireThis();
                 const home = vm.frame().closure.?.meta.?.home_object orelse return vm.bug("super_get_prop without home_object");
                 try cache.ensurePush(vm);
+                const name_idx = cache.operand(0);
+                if (name_idx < p.name_atoms.len and home.isObject() and home.asObject().kind != .proxy) {
+                    if (home.asObject().proto) |sb| {
+                        const sb_val = Value.fromObject(sb);
+                        const atom = p.name_atoms[name_idx];
+                        if (fastGetProp(rt, p, pc, sb_val, atom)) |v| {
+                            try cache.push(vm, v);
+                            cache.syncSp(vm);
+                            return false;
+                        }
+                        cache.syncSp(vm);
+                        const r = try object.getWithReceiver(rt, sb_val, this_val, object.namedAtom(atom));
+                        populateGetPropIc(rt, p, pc, sb_val, atom);
+                        try cache.push(vm, r);
+                        cache.syncSp(vm);
+                        return false;
+                    }
+                }
+                cache.syncSp(vm);
                 const super_base = try object.getPrototypeOfValue(rt, home);
                 try object.requireObjectCoercible(rt, super_base, null);
-                try cache.push(vm, try object.getWithReceiver(rt, super_base, this_val, try vm.nameKey(cache.operand(0))));
+                try cache.push(vm, try object.getWithReceiver(rt, super_base, this_val, try vm.nameKey(name_idx)));
             },
             .super_get_elem => {
                 cache.syncSp(vm);
@@ -3574,6 +3785,49 @@ inline fn matchGetPropIc(o: *const heap.Object, atom_addr: usize, sid: u32, ic: 
         else => {},
     }
     return null;
+}
+
+inline fn fastGetPrivate(rt: *Runtime, p: *const Proto, pc: u32, obj: Value, brand_val: Value, atom: *heap.String) OptValue {
+    if (obj.isObject() and brand_val.isClosure()) {
+        const o = obj.asObject();
+        if (rt.heap.objectPrivateProps(o)) |pp| {
+            const brand = @constCast(brand_val.asClosure());
+            const slot = propIcBucket(rt, p, pc)[0].slot;
+            if (slot < pp.count()) {
+                const k = pp.keys()[slot];
+                if (k.brand == brand and k.name == atom) {
+                    const prop = pp.values()[slot];
+                    if (!prop.is_accessor) {
+                        o.obj.checkLive();
+                        heap.checkValue(prop.value);
+                        return OptValue.some(prop.value);
+                    }
+                }
+            }
+        }
+    }
+    return .none;
+}
+
+inline fn fastSetPrivate(rt: *Runtime, p: *const Proto, pc: u32, obj: Value, brand_val: Value, atom: *heap.String, v: Value) bool {
+    if (obj.isObject() and brand_val.isClosure()) {
+        const o = obj.asObject();
+        if (rt.heap.objectPrivateProps(o)) |pp| {
+            const brand = @constCast(brand_val.asClosure());
+            const slot = propIcBucket(rt, p, pc)[0].slot;
+            if (slot < pp.count()) {
+                const k = pp.keys()[slot];
+                if (k.brand == brand and k.name == atom) {
+                    const prop = &pp.values()[slot];
+                    if (!prop.is_accessor and prop.writable) {
+                        rt.heap.storePrivateSlot(o, pp, slot, v);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
 }
 
 noinline fn fastGetPropPoly(o: *const heap.Object, atom_addr: usize, sid: u32, b: *const [4]rt_mod.PropIc) ?Value {

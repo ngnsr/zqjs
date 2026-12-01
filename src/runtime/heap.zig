@@ -356,11 +356,18 @@ pub const PropStore = union(enum) {
     shaped: struct {
         shape: ?*Shape = null,
         inline_slots: [INLINE_SLOTS]Value = @splat(.undefined),
-        extra: []Value = &.{},
+        /// Overflow property slots for objects with > INLINE_SLOTS shaped properties.
+        /// When non-null, `extra.?[0].bits` holds the allocated slot capacity and
+        /// slots `INLINE_SLOTS..` live at `extra.?[1 + (slot - INLINE_SLOTS)]`.
+        extra: ?[*]Value = null,
     },
     dict: std.AutoArrayHashMapUnmanaged(PropKey, Property),
 
     pub const empty: PropStore = .{ .shaped = .{} };
+
+    pub inline fn extraCap(extra: ?[*]Value) usize {
+        return if (extra) |p| @intCast(p[0].bits) else 0;
+    }
 
     pub const Iterator = struct {
         pub const Entry = struct {
@@ -398,12 +405,12 @@ pub const PropStore = union(enum) {
 
     pub inline fn getShapedSlot(self: *const PropStore, slot: usize) Value {
         const sh = &self.shaped;
-        return if (slot < INLINE_SLOTS) sh.inline_slots[slot] else sh.extra[slot - INLINE_SLOTS];
+        return if (slot < INLINE_SLOTS) sh.inline_slots[slot] else sh.extra.?[1 + (slot - INLINE_SLOTS)];
     }
 
     pub inline fn setShapedSlot(self: *PropStore, slot: usize, val: Value) void {
         const sh = &self.shaped;
-        if (slot < INLINE_SLOTS) sh.inline_slots[slot] = val else sh.extra[slot - INLINE_SLOTS] = val;
+        if (slot < INLINE_SLOTS) sh.inline_slots[slot] = val else sh.extra.?[1 + (slot - INLINE_SLOTS)] = val;
     }
 
     pub inline fn shapeId(self: *const PropStore) u32 {
@@ -460,7 +467,7 @@ pub const PropStore = union(enum) {
     pub fn deinit(self: *PropStore, alloc: Allocator) void {
         switch (self.*) {
             .shaped => |*sh| {
-                if (sh.extra.len > 0) alloc.free(sh.extra);
+                if (sh.extra) |p| alloc.free(p[0 .. 1 + @as(usize, @intCast(p[0].bits))]);
                 sh.* = .{};
             },
             .dict => |*d| d.deinit(alloc),
@@ -695,6 +702,12 @@ pub const PromiseReaction = union(enum) {
     },
 };
 
+pub const SingleJsReaction = struct {
+    child: ?*Object,
+    on_fulfilled: Value,
+    on_rejected: Value,
+};
+
 pub const PromiseState = struct {
     state: PromiseStateTag = .pending,
     already_resolved: bool = false,
@@ -703,14 +716,10 @@ pub const PromiseState = struct {
     result: Value = .undefined,
     reactions_data: union {
         none: void,
-        single_js: struct {
-            child: ?*Object,
-            on_fulfilled: Value,
-            on_rejected: Value,
-        },
+        single_js: *SingleJsReaction,
         single_await: *Coroutine,
         single_all: *Object,
-        many: std.ArrayList(PromiseReaction),
+        many: *std.ArrayList(PromiseReaction),
     } = .{ .none = {} },
 
     pub fn reactionCount(self: *const PromiseState) usize {
@@ -725,12 +734,14 @@ pub const PromiseState = struct {
         switch (self.reactions_tag) {
             .empty => switch (rx) {
                 .js => |j| {
-                    self.reactions_tag = .single_js;
-                    self.reactions_data = .{ .single_js = .{
+                    const box = try alloc.create(SingleJsReaction);
+                    box.* = .{
                         .child = j.child,
                         .on_fulfilled = j.on_fulfilled,
                         .on_rejected = j.on_rejected,
-                    } };
+                    };
+                    self.reactions_tag = .single_js;
+                    self.reactions_data = .{ .single_js = box };
                 },
                 .await_co => |co| {
                     self.reactions_tag = .single_await;
@@ -743,8 +754,12 @@ pub const PromiseState = struct {
                 },
             },
             .single_js => {
-                const prev = self.reactions_data.single_js;
-                var list: std.ArrayList(PromiseReaction) = .empty;
+                const prev_box = self.reactions_data.single_js;
+                const prev = prev_box.*;
+                const list = try alloc.create(std.ArrayList(PromiseReaction));
+                errdefer alloc.destroy(list);
+                list.* = .empty;
+                errdefer list.deinit(alloc);
                 try list.ensureTotalCapacity(alloc, 2);
                 list.appendAssumeCapacity(.{ .js = .{
                     .child = prev.child,
@@ -752,12 +767,16 @@ pub const PromiseState = struct {
                     .on_rejected = prev.on_rejected,
                 } });
                 list.appendAssumeCapacity(rx);
+                alloc.destroy(prev_box);
                 self.reactions_tag = .many;
                 self.reactions_data = .{ .many = list };
             },
             .single_await => {
                 const prev = self.reactions_data.single_await;
-                var list: std.ArrayList(PromiseReaction) = .empty;
+                const list = try alloc.create(std.ArrayList(PromiseReaction));
+                errdefer alloc.destroy(list);
+                list.* = .empty;
+                errdefer list.deinit(alloc);
                 try list.ensureTotalCapacity(alloc, 2);
                 list.appendAssumeCapacity(.{ .await_co = prev });
                 list.appendAssumeCapacity(rx);
@@ -767,7 +786,10 @@ pub const PromiseState = struct {
             .single_all => {
                 const prev_state = self.reactions_data.single_all;
                 const prev_idx = self.single_all_index;
-                var list: std.ArrayList(PromiseReaction) = .empty;
+                const list = try alloc.create(std.ArrayList(PromiseReaction));
+                errdefer alloc.destroy(list);
+                list.* = .empty;
+                errdefer list.deinit(alloc);
                 try list.ensureTotalCapacity(alloc, 2);
                 list.appendAssumeCapacity(.{ .combinator_all = .{ .state = prev_state, .index = prev_idx } });
                 list.appendAssumeCapacity(rx);
@@ -779,8 +801,13 @@ pub const PromiseState = struct {
     }
 
     pub fn deinitReactions(self: *PromiseState, alloc: Allocator) void {
-        if (self.reactions_tag == .many) {
-            self.reactions_data.many.deinit(alloc);
+        switch (self.reactions_tag) {
+            .single_js => alloc.destroy(self.reactions_data.single_js),
+            .many => {
+                self.reactions_data.many.deinit(alloc);
+                alloc.destroy(self.reactions_data.many);
+            },
+            .empty, .single_await, .single_all => {},
         }
         self.reactions_tag = .empty;
         self.reactions_data = .{ .none = {} };
@@ -944,23 +971,21 @@ pub const Object = struct {
     /// Own properties in insertion order: shared Shape + dense slots (≤ MAX_SHAPE_PROPS data props)
     /// or dictionary hash map fallback (M58, D88).
     props: PropStore = .empty,
-    /// Private fields/methods/accessors keyed by `(class_ctor, atom_name)` (M35, D65).
-    private_props: ?*PrivateMap = null,
     kind: union(enum) {
         ordinary,
         /// Dense elements 0 … len-1: no holes, ever (D13).
         array: std.ArrayList(Value),
-        /// Insertion-ordered collection storage shared by Map and Set (M14).
-        map: OrderedTable,
-        set: OrderedTable,
+        /// Insertion-ordered collection storage shared by Map and Set (M14); boxed so `Object` stays small.
+        map: *OrderedTable,
+        set: *OrderedTable,
         /// Built-in iterator state (M14.4).
         iterator: IteratorState,
         /// Native Promise state (M18).
         promise: PromiseState,
         /// Compiled RegExp state (M30, D61); boxed so `Object` stays small.
         regexp: *RegExpState,
-        /// Generator object state (M37, D67).
-        generator: GeneratorState,
+        /// Generator object state (M37, D67); boxed so `Object` stays small.
+        generator: *GeneratorState,
         /// ES Module namespace exotic object (M42, D72).
         module_namespace: ModuleNamespace,
         /// Binary buffer backing TypedArray and DataView (M43, D73).
@@ -991,6 +1016,7 @@ pub const Object = struct {
     array_length_writable: bool = true,
     has_index_overrides: bool = false,
     regexp_last_index_writable: bool = true,
+    has_private_props: bool = false,
     ordinary_tag: enum(u8) { plain, @"error", arguments } = .plain,
     /// Monotonic version bumped on every structural/descriptor mutation while in `.dict` mode;
     /// used by VM property ICs to cache dictionary-mode objects and prototypes in O(1).
@@ -1117,6 +1143,8 @@ pub const Heap = struct {
     prop_cards: std.AutoHashMapUnmanaged(*Object, []u64) = .empty,
     /// Captured JS stack trace strings for Error objects (side-table so `Object` stays unchanged).
     error_stacks: std.AutoHashMapUnmanaged(*const Object, *const String) = .empty,
+    /// Private fields/methods/accessors for class instances (M35, D65; side-table so `Object` stays small).
+    private_props: std.AutoHashMapUnmanaged(*const Object, *PrivateMap) = .empty,
     /// Collect at every safepoint, not only when requested (tests; always under -Dgc-stress).
     collect_always: bool = gc_stress,
     /// Run the heap verifier after every collection (always under -Dgc-stress; a
@@ -1271,6 +1299,16 @@ pub const Heap = struct {
                 }
                 if (o.ordinary_tag == .@"error") {
                     if (h.error_stacks.get(o)) |s| h.markObj(@constCast(&s.obj));
+                }
+                if (o.has_private_props) {
+                    if (h.private_props.get(o)) |pp| {
+                        for (pp.keys(), pp.values()) |pk, pv| {
+                            h.markObj(&pk.brand.obj);
+                            h.markObj(&pk.name.obj);
+                            h.markValue(pv.value);
+                            if (pv.is_accessor) h.markValue(pv.setter);
+                        }
+                    }
                 }
             }
             forEachChild(obj, h, markObj);
@@ -1454,19 +1492,21 @@ pub const Heap = struct {
                     const inl = @min(n, INLINE_SLOTS);
                     for (sh.inline_slots[0..inl]) |v| visitValue(v, &scan, RememberedScan.child);
                     if (n > INLINE_SLOTS) {
-                        for (sh.extra[0 .. n - INLINE_SLOTS]) |v| visitValue(v, &scan, RememberedScan.child);
+                        for (sh.extra.?[1 .. 1 + (n - INLINE_SLOTS)]) |v| visitValue(v, &scan, RememberedScan.child);
                     }
                 },
                 .dict => |*d| if (h.prop_cards.get(o)) |words| {
                     scanDirty(words, d.count(), &scan, o, RememberedScan.entries);
                 } else scan.entries(o, 0, d.count()),
             }
-            if (o.private_props) |pp| {
-                for (pp.keys(), pp.values()) |pk, pv| {
-                    scan.child(&pk.brand.obj);
-                    scan.child(&pk.name.obj);
-                    visitValue(pv.value, &scan, RememberedScan.child);
-                    if (pv.is_accessor) visitValue(pv.setter, &scan, RememberedScan.child);
+            if (o.has_private_props) {
+                if (h.private_props.get(o)) |pp| {
+                    for (pp.keys(), pp.values()) |pk, pv| {
+                        scan.child(&pk.brand.obj);
+                        scan.child(&pk.name.obj);
+                        visitValue(pv.value, &scan, RememberedScan.child);
+                        if (pv.is_accessor) visitValue(pv.setter, &scan, RememberedScan.child);
+                    }
                 }
             }
             if (o.ordinary_tag == .@"error") {
@@ -1652,6 +1692,16 @@ pub const Heap = struct {
                     if (o.ordinary_tag == .@"error") {
                         if (h.error_stacks.get(o)) |s| Check.edge(&c, @constCast(&s.obj));
                     }
+                    if (o.has_private_props) {
+                        if (h.private_props.get(o)) |pp| {
+                            for (pp.keys(), pp.values()) |pk, pv| {
+                                Check.edge(&c, &pk.brand.obj);
+                                Check.edge(&c, &pk.name.obj);
+                                visitValue(pv.value, &c, Check.edge);
+                                if (pv.is_accessor) visitValue(pv.setter, &c, Check.edge);
+                            }
+                        }
+                    }
                     switch (o.kind) {
                         .weak_map => |wm| {
                             if (wm.weak_next != null) return error.GrayListNotEmpty;
@@ -1754,6 +1804,8 @@ pub const Heap = struct {
         h.prop_cards.deinit(h.allocator());
         std.debug.assert(h.error_stacks.count() == 0); // gone with their objects (release)
         h.error_stacks.deinit(h.gpa);
+        std.debug.assert(h.private_props.count() == 0); // gone with their objects (release)
+        h.private_props.deinit(h.gpa);
         var t = h.tombstones;
         while (t) |obj| {
             t = obj.next;
@@ -1835,9 +1887,12 @@ pub const Heap = struct {
     }
 
     pub fn newMap(h: *Heap, proto: ?*Object) Error!*Object {
+        const table = h.allocator().create(OrderedTable) catch |e| return h.failed(e);
+        errdefer h.allocator().destroy(table);
+        table.* = .{};
         const o = try h.newObjectRaw(proto);
-        o.kind = .{ .map = .{} };
-        if (alloc_profile.enabled) alloc_profile.recordAlloc(.map, @sizeOf(Object) + per_allocation_overhead);
+        o.kind = .{ .map = table };
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.map, @sizeOf(Object) + @sizeOf(OrderedTable) + 2 * per_allocation_overhead);
         return o;
     }
 
@@ -1862,9 +1917,12 @@ pub const Heap = struct {
     }
 
     pub fn newSet(h: *Heap, proto: ?*Object) Error!*Object {
+        const table = h.allocator().create(OrderedTable) catch |e| return h.failed(e);
+        errdefer h.allocator().destroy(table);
+        table.* = .{};
         const o = try h.newObjectRaw(proto);
-        o.kind = .{ .set = .{} };
-        if (alloc_profile.enabled) alloc_profile.recordAlloc(.set, @sizeOf(Object) + per_allocation_overhead);
+        o.kind = .{ .set = table };
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.set, @sizeOf(Object) + @sizeOf(OrderedTable) + 2 * per_allocation_overhead);
         return o;
     }
 
@@ -1993,19 +2051,22 @@ pub const Heap = struct {
     /// A generator object (D67) owning the suspended coroutine `co`; `is_async`: an async
     /// generator (D68), whose coroutine points back at it.
     pub fn newGenerator(h: *Heap, proto: ?*Object, co: *Coroutine, is_async: bool) Error!*Object {
+        const state = h.allocator().create(GeneratorState) catch |e| return h.failed(e);
+        errdefer h.allocator().destroy(state);
+        state.* = .{ .co = co, .is_async = is_async };
         const o = try h.newObjectRaw(proto);
-        o.kind = .{ .generator = .{ .co = co, .is_async = is_async } }; // a new object is young: no barrier
+        o.kind = .{ .generator = state }; // a new object is young: no barrier
         if (is_async) {
             co.generator = o;
             h.barrierObj(&co.obj, &o.obj);
         }
-        if (alloc_profile.enabled) alloc_profile.recordAlloc(.generator, @sizeOf(Object) + per_allocation_overhead);
+        if (alloc_profile.enabled) alloc_profile.recordAlloc(.generator, @sizeOf(Object) + @sizeOf(GeneratorState) + 2 * per_allocation_overhead);
         return o;
     }
 
     /// Appends a request to async generator `gen`'s queue (D68), with the write barrier.
     pub fn pushAsyncGenRequest(h: *Heap, gen: *Object, rq: AsyncGenRequest) Error!void {
-        const g = &gen.kind.generator;
+        const g = gen.kind.generator;
         g.queue.append(h.allocator(), rq) catch |e| return h.failed(e);
         h.barrier(&gen.obj, null, rq.value);
         h.barrierObj(&gen.obj, &rq.promise.obj);
@@ -2256,7 +2317,7 @@ pub const Heap = struct {
                 });
             }
         }
-        if (sh.extra.len > 0) h.allocator().free(sh.extra);
+        if (sh.extra) |p| h.allocator().free(p[0 .. 1 + @as(usize, @intCast(p[0].bits))]);
         o.props = .{ .dict = dict };
         h.bumpDictVersion(o);
         if (alloc_profile.enabled) alloc_profile.recordShapeToDict();
@@ -2324,15 +2385,17 @@ pub const Heap = struct {
 
     fn ensureShapedExtra(h: *Heap, o: *Object, need_extra: usize) Error!void {
         const sh = &o.props.shaped;
-        if (sh.extra.len >= need_extra) return;
-        const new_len = @min(MAX_SHAPE_PROPS - INLINE_SLOTS, @max(need_extra, @max(@as(usize, 4), sh.extra.len * 2)));
-        const new_buf = h.allocator().alloc(Value, new_len) catch |e| return h.failed(e);
-        if (sh.extra.len > 0) {
-            @memcpy(new_buf[0..sh.extra.len], sh.extra);
-            h.allocator().free(sh.extra);
+        const old_cap = PropStore.extraCap(sh.extra);
+        if (old_cap >= need_extra) return;
+        const new_cap = @min(MAX_SHAPE_PROPS - INLINE_SLOTS, @max(need_extra, @max(@as(usize, 4), old_cap * 2)));
+        const new_buf = h.allocator().alloc(Value, 1 + new_cap) catch |e| return h.failed(e);
+        new_buf[0] = .{ .bits = @intCast(new_cap) };
+        if (sh.extra) |old_p| {
+            @memcpy(new_buf[1 .. 1 + old_cap], old_p[1 .. 1 + old_cap]);
+            h.allocator().free(old_p[0 .. 1 + old_cap]);
         }
-        @memset(new_buf[sh.extra.len..], .undefined);
-        sh.extra = new_buf;
+        @memset(new_buf[1 + old_cap ..], .undefined);
+        sh.extra = new_buf.ptr;
     }
 
     fn sweepShapes(h: *Heap) void {
@@ -2375,7 +2438,7 @@ pub const Heap = struct {
                         sh.inline_slots[next_sh.slot] = value;
                     } else {
                         try h.ensureShapedExtra(o, next_sh.count - INLINE_SLOTS);
-                        sh.extra[next_sh.slot - INLINE_SLOTS] = value;
+                        sh.extra.?[1 + (next_sh.slot - INLINE_SLOTS)] = value;
                     }
                     sh.shape = next_sh;
                     h.barrierObj(&o.obj, key.obj);
@@ -2578,6 +2641,16 @@ pub const Heap = struct {
         h.elementBarrier(arr, i, value);
     }
 
+    /// Tight capacity growth for JS dense arrays. `std.ArrayList.growCapacity` uses
+    /// `cache_line / @sizeOf(Value)` (= 16 on arm64), which over-allocates 1-element
+    /// arrays to 17 slots (136 B) and 10-element literals to 31 slots (248 B).
+    inline fn growArrayCapacity(old_cap: usize, needed: usize) usize {
+        if (old_cap == 0) {
+            return if (needed <= 4) 4 else if (needed <= 8) 8 else needed;
+        }
+        return @max(needed, old_cap +| @max(@as(usize, 4), old_cap / 2));
+    }
+
     /// Makes room for `needed` elements, growing the card bitmap first (GC_DESIGN.md §15): if
     /// the bitmap can't grow nothing has changed, and if the elements can't, a bitmap
     /// that is already big enough is harmless (its new bits are clean).
@@ -2585,7 +2658,7 @@ pub const Heap = struct {
         const elements = elementsOf(arr);
         if (elements.capacity >= needed) return;
         const old_cap = elements.capacity;
-        const capacity = std.ArrayList(Value).growCapacity(needed);
+        const capacity = growArrayCapacity(old_cap, needed);
         if (capacity >= card_elements) try h.growCards(arr, capacity);
         elements.ensureTotalCapacityPrecise(h.allocator(), capacity) catch |e| return h.failed(e);
         if (alloc_profile.enabled) alloc_profile.recordArrayRealloc(old_cap, capacity * @sizeOf(Value));
@@ -2765,14 +2838,22 @@ pub const Heap = struct {
         h.barrier(&c.obj, null, key_val);
     }
 
+    pub inline fn getPrivateProp(h: *const Heap, o: *const Object, pk: PrivateKey) ?Property {
+        if (!o.has_private_props) return null;
+        const pp = h.private_props.get(o) orelse return null;
+        return pp.get(pk);
+    }
+
     pub fn definePrivateProperty(h: *Heap, target: Value, key: PrivateKey, prop: Property) Error!void {
         switch (target.unpack()) {
             .object => |o| {
                 o.obj.checkLive();
-                const pp = o.private_props orelse blk: {
+                const pp = if (o.has_private_props) h.private_props.get(o).? else blk: {
                     const box = h.allocator().create(PrivateMap) catch |e| return h.failed(e);
+                    errdefer h.allocator().destroy(box);
                     box.* = .empty;
-                    o.private_props = box;
+                    try h.private_props.put(h.gpa, o, box);
+                    o.has_private_props = true;
                     break :blk box;
                 };
                 const gop = pp.getOrPut(h.allocator(), key) catch |e| return h.failed(e);
@@ -2809,7 +2890,7 @@ pub const Heap = struct {
         switch (target.unpack()) {
             .object => |o| {
                 o.obj.checkLive();
-                const p = o.private_props.?.getPtr(key).?;
+                const p = h.private_props.get(o).?.getPtr(key).?;
                 const old = p.value;
                 p.value = value;
                 h.barrier(&o.obj, old, value);
@@ -3223,10 +3304,12 @@ pub const Heap = struct {
                 const o: *Object = @fieldParentPtr("obj", obj);
                 o.props.deinit(h.allocator()); // refunds through the counting allocator
                 o.props = .empty;
-                if (o.private_props) |pp| {
-                    pp.deinit(h.allocator());
-                    h.allocator().destroy(pp);
-                    o.private_props = null;
+                if (o.has_private_props) {
+                    if (h.private_props.fetchRemove(o)) |kv| {
+                        kv.value.deinit(h.allocator());
+                        h.allocator().destroy(kv.value);
+                    }
+                    o.has_private_props = false;
                 }
                 if (h.prop_cards.fetchRemove(o)) |kv| h.allocator().free(kv.value);
                 if (o.ordinary_tag == .@"error") _ = h.error_stacks.remove(o);
@@ -3236,9 +3319,15 @@ pub const Heap = struct {
                         elements.deinit(h.allocator());
                         if (h.cards.fetchRemove(o)) |kv| h.allocator().free(kv.value);
                     },
-                    .map, .set => |*table| table.deinit(h.allocator()),
+                    .map, .set => |table| {
+                        table.deinit(h.allocator());
+                        h.allocator().destroy(table);
+                    },
                     .iterator => {},
-                    .generator => |*g| g.queue.deinit(h.allocator()),
+                    .generator => |g| {
+                        g.queue.deinit(h.allocator());
+                        h.allocator().destroy(g);
+                    },
                     .promise => |*pr| pr.deinitReactions(h.allocator()),
                     .regexp => |re| {
                         re.program.deinit(h.allocator());
@@ -3463,7 +3552,7 @@ pub fn forEachChild(obj: *Obj, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *
                     const inl = @min(n, INLINE_SLOTS);
                     for (sh.inline_slots[0..inl]) |v| visitValue(v, ctx, visit);
                     if (n > INLINE_SLOTS) {
-                        for (sh.extra[0 .. n - INLINE_SLOTS]) |v| visitValue(v, ctx, visit);
+                        for (sh.extra.?[1 .. 1 + (n - INLINE_SLOTS)]) |v| visitValue(v, ctx, visit);
                     }
                 },
                 .dict => |*d| for (d.keys(), d.values()) |k, p| {
@@ -3471,14 +3560,6 @@ pub fn forEachChild(obj: *Obj, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *
                     visitValue(p.value, ctx, visit);
                     if (p.is_accessor) visitValue(p.setter, ctx, visit);
                 },
-            }
-            if (o.private_props) |pp| {
-                for (pp.keys(), pp.values()) |pk, pv| {
-                    visit(ctx, &pk.brand.obj);
-                    visit(ctx, &pk.name.obj);
-                    visitValue(pv.value, ctx, visit);
-                    if (pv.is_accessor) visitValue(pv.setter, ctx, visit);
-                }
             }
             switch (o.kind) {
                 .ordinary => {},

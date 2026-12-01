@@ -264,7 +264,7 @@ pub const UnboxedGenStep = union(enum) {
 /// `%GeneratorPrototype%.next/throw/return` on generator `gen` (D67): the iterator result,
 /// or the raw inner result of a `yield*`.
 pub fn resumeGenerator(rt: *Runtime, gen: *heap.Object, mode: ResumeMode, val: Value) Error!Value {
-    const g = &gen.kind.generator;
+    const g = gen.kind.generator;
     switch (g.state) {
         .executing => return rt.throw(.TypeError, &.{.{ .ascii = "Generator is already running" }}),
         .suspended_start => if (mode != .next) completeGenerator(rt, gen),
@@ -317,7 +317,7 @@ pub fn resumeGenerator(rt: *Runtime, gen: *heap.Object, mode: ResumeMode, val: V
 /// Unboxed sync generator step (for internal iterator stepping and `yield*` delegation):
 /// returns the yielded or returned value directly without allocating `{ value, done }`.
 pub fn resumeGeneratorUnboxed(rt: *Runtime, gen: *heap.Object, mode: ResumeMode, val: Value) Error!UnboxedGenStep {
-    const g = &gen.kind.generator;
+    const g = gen.kind.generator;
     switch (g.state) {
         .executing => return rt.throw(.TypeError, &.{.{ .ascii = "Generator is already running" }}),
         .suspended_start => if (mode != .next) completeGenerator(rt, gen),
@@ -391,7 +391,7 @@ pub fn asyncGeneratorRequest(rt: *Runtime, this: Value, mode: ResumeMode, val: V
         return root_buf[0];
     }
     const gen = this.asObject();
-    const g = &gen.kind.generator;
+    const g = gen.kind.generator;
     switch (mode) {
         .next => if (g.state == .completed) {
             root_buf[3] = try builtins.iterResult(rt, .undefined, true);
@@ -424,7 +424,7 @@ pub fn asyncGeneratorRequest(rt: *Runtime, this: Value, mode: ResumeMode, val: V
 /// `return(v)` at a `yield` first awaits `v` (AsyncGeneratorUnwrapYieldResumption): the
 /// driver does that await, so it covers `yield` and async `yield*` on both engines alike.
 fn resumeAsyncGenerator(rt: *Runtime, gen: *heap.Object, mode: ResumeMode, val: Value) Error!void {
-    const g = &gen.kind.generator;
+    const g = gen.kind.generator;
     const at_yield = g.state == .suspended_yield;
     g.state = .executing;
     if (mode == .@"return" and at_yield) {
@@ -455,7 +455,7 @@ fn resumeAsyncGenerator(rt: *Runtime, gen: *heap.Object, mode: ResumeMode, val: 
 /// Runs the generator's engine with `mode`/`val` and handles each outcome, continuing
 /// without suspending while a `yield` finds more queued requests.
 fn runAsyncGenerator(rt: *Runtime, gen: *heap.Object, mode0: ResumeMode, val0: Value) Error!void {
-    const g = &gen.kind.generator;
+    const g = gen.kind.generator;
     var mode = mode0;
     var val = val0;
     var gen_root_buf = [_]Value{ Value.fromObject(gen), .undefined };
@@ -537,7 +537,7 @@ fn runAsyncGenerator(rt: *Runtime, gen: *heap.Object, mode0: ResumeMode, val0: V
 /// AsyncGeneratorCompleteStep: removes the head request and resolves its promise with
 /// `{ value, done }`, or rejects it with `value`.
 fn completeStep(rt: *Runtime, gen: *heap.Object, value: Value, done: bool, rejected: bool) Error!void {
-    const g = &gen.kind.generator;
+    const g = gen.kind.generator;
     if (g.queue.items.len == 0) return rt.bug("an async generator step without a request");
     const p = g.queue.items[0].promise;
     var root_buf = [_]Value{ Value.fromObject(p), value, .undefined };
@@ -556,7 +556,7 @@ fn completeStep(rt: *Runtime, gen: *heap.Object, value: Value, done: bool, rejec
 /// AsyncGeneratorDrainQueue on a completed generator: `next` → `{ undefined, true }`,
 /// `throw` → rejected, `return(v)` → AsyncGeneratorAwaitReturn (which drains on after it).
 fn drainQueue(rt: *Runtime, gen: *heap.Object) Error!void {
-    const g = &gen.kind.generator;
+    const g = gen.kind.generator;
     while (g.queue.items.len > 0) {
         const head = g.queue.items[0];
         switch (head.mode) {
@@ -571,7 +571,7 @@ fn drainQueue(rt: *Runtime, gen: *heap.Object) Error!void {
 /// AsyncGeneratorAwaitReturn: awaits the head `return(v)` request's `v` with a promise
 /// reaction, then settles that request and drains the rest.
 fn awaitReturn(rt: *Runtime, gen: *heap.Object) Error!void {
-    const g = &gen.kind.generator;
+    const g = gen.kind.generator;
     g.state = .awaiting_return;
     var root_buf = [_]Value{ Value.fromObject(gen), .undefined, .undefined, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
@@ -600,7 +600,7 @@ fn awaitReturnRejected(rt: *Runtime, gen: *heap.Object, args: []const Value) Err
 }
 
 fn awaitReturnSettled(rt: *Runtime, gen: *heap.Object, v: Value, rejected: bool) Error!void {
-    const g = &gen.kind.generator;
+    const g = gen.kind.generator;
     if (g.state != .awaiting_return) return rt.bug("an AwaitReturn reaction on a generator not awaiting it");
     try completeStep(rt, gen, v, true, rejected);
     return drainQueue(rt, gen);
@@ -613,7 +613,7 @@ fn faultAsyncGenerator(rt: *Runtime, gen: *heap.Object) void {
 }
 
 fn completeGenerator(rt: *Runtime, gen: *heap.Object) void {
-    const g = &gen.kind.generator;
+    const g = gen.kind.generator;
     g.state = .completed;
     if (g.co) |co| {
         co.state = .done;

@@ -833,9 +833,9 @@ pub fn definePublicField(rt: *Runtime, target: Value, k: Key, v: Value) Error!vo
     }, true);
 }
 
-fn privateLookup(target: Value, pk: heap_mod.PrivateKey) ?Property {
+fn privateLookup(rt: *Runtime, target: Value, pk: heap_mod.PrivateKey) ?Property {
     return switch (target.unpack()) {
-        .object => |o| if (o.private_props) |pp| pp.get(pk) else null,
+        .object => |o| rt.heap.getPrivateProp(o, pk),
         .closure => |c| if (c.meta) |m| m.private_props.get(pk) else null,
         else => null,
     };
@@ -843,7 +843,7 @@ fn privateLookup(target: Value, pk: heap_mod.PrivateKey) ?Property {
 
 pub fn definePrivateField(rt: *Runtime, target: Value, brand: *const heap_mod.Closure, name_str: *String, v: Value) Error!void {
     const pk: heap_mod.PrivateKey = .{ .brand = @constCast(brand), .name = name_str };
-    if (privateLookup(target, pk) != null) {
+    if (privateLookup(rt, target, pk) != null) {
         return rt.throw(.TypeError, &.{.{ .ascii = "Cannot initialize private member twice on the same object" }});
     }
     try rt.heap.definePrivateProperty(target, pk, .{ .value = v, .enumerable = false, .writable = true, .configurable = false });
@@ -851,7 +851,7 @@ pub fn definePrivateField(rt: *Runtime, target: Value, brand: *const heap_mod.Cl
 
 pub fn definePrivateMethod(rt: *Runtime, target: Value, brand: *const heap_mod.Closure, name_str: *String, fn_val: Value) Error!void {
     const pk: heap_mod.PrivateKey = .{ .brand = @constCast(brand), .name = name_str };
-    if (privateLookup(target, pk) != null) {
+    if (privateLookup(rt, target, pk) != null) {
         return rt.throw(.TypeError, &.{.{ .ascii = "Cannot initialize private member twice on the same object" }});
     }
     try rt.heap.definePrivateProperty(target, pk, .{ .value = fn_val, .enumerable = false, .writable = false, .configurable = false });
@@ -859,7 +859,7 @@ pub fn definePrivateMethod(rt: *Runtime, target: Value, brand: *const heap_mod.C
 
 pub fn definePrivateAccessor(rt: *Runtime, target: Value, brand: *const heap_mod.Closure, name_str: *String, fn_val: Value, is_setter: bool) Error!void {
     const pk: heap_mod.PrivateKey = .{ .brand = @constCast(brand), .name = name_str };
-    const existing = privateLookup(target, pk);
+    const existing = privateLookup(rt, target, pk);
     if (existing) |ex| {
         if (!ex.is_accessor or (is_setter and !ex.setter.isUndefined()) or (!is_setter and !ex.value.isUndefined())) {
             return rt.throw(.TypeError, &.{.{ .ascii = "Cannot initialize private member twice on the same object" }});
@@ -883,7 +883,7 @@ pub fn getPrivate(rt: *Runtime, base: Value, brand: *const heap_mod.Closure, nam
         return rt.throw(.TypeError, &.{.{ .ascii = "Cannot read private member from undefined or null" }});
     }
     const pk: heap_mod.PrivateKey = .{ .brand = @constCast(brand), .name = name_str };
-    const p = privateLookup(base, pk) orelse {
+    const p = privateLookup(rt, base, pk) orelse {
         return rt.throw(.TypeError, &.{.{ .ascii = "Cannot read private member from an object whose class did not declare it" }});
     };
     if (p.is_accessor) {
@@ -901,7 +901,7 @@ pub fn setPrivate(rt: *Runtime, base: Value, brand: *const heap_mod.Closure, nam
         return rt.throw(.TypeError, &.{.{ .ascii = "Cannot write private member to undefined or null" }});
     }
     const pk: heap_mod.PrivateKey = .{ .brand = @constCast(brand), .name = name_str };
-    const p = privateLookup(base, pk) orelse {
+    const p = privateLookup(rt, base, pk) orelse {
         return rt.throw(.TypeError, &.{.{ .ascii = "Cannot write private member to an object whose class did not declare it" }});
     };
     if (p.is_accessor) {
@@ -922,7 +922,7 @@ pub fn hasPrivate(rt: *Runtime, base: Value, brand: *const heap_mod.Closure, nam
     if (!base.isObjectLike()) {
         return rt.throw(.TypeError, &.{.{ .ascii = "Cannot use 'in' operator to search for private member in a non-object" }});
     }
-    return privateLookup(base, .{ .brand = @constCast(brand), .name = name_str }) != null;
+    return privateLookup(rt, base, .{ .brand = @constCast(brand), .name = name_str }) != null;
 }
 
 fn putOwn(rt: *Runtime, o: *Object, k: Key, v: Value) Error!void {

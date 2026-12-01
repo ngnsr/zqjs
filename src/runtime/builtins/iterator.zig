@@ -224,8 +224,7 @@ fn iteratorCloseDirect(rt: *Runtime, iter: Value, is_throw: bool) Error!void {
     }
 }
 
-fn iteratorStepDirect(rt: *Runtime, iter: Value, next_method: Value) Error!?Value {
-    const res = try rt.callCallable(next_method, iter, &.{});
+fn iteratorUnpackResult(rt: *Runtime, res: Value) Error!?Value {
     if (!res.isObjectLike()) {
         return rt.throw(.TypeError, &.{.{ .ascii = "Iterator result is not an object" }});
     }
@@ -238,17 +237,35 @@ fn iteratorStepDirect(rt: *Runtime, iter: Value, next_method: Value) Error!?Valu
     return try object.get(rt, res, try object.named(rt, "value"));
 }
 
+fn iteratorStepDirect(rt: *Runtime, iter: Value, next_method: Value) Error!?Value {
+    if (next_method.isNative() and iter.isObject()) {
+        const nat = next_method.asNative();
+        const obj = iter.asObject();
+        if (nat == &iterator_helper_next and obj.kind == .iterator and obj.kind.iterator.kind == .helper) {
+            return iteratorHelperNextVal(rt, obj);
+        }
+        if (nat == &generator_next and obj.kind == .generator and !obj.kind.generator.is_async) {
+            return switch (try coroutine.resumeGeneratorUnboxed(rt, obj, .next, .undefined)) {
+                .yielded => |v| v,
+                .returned => null,
+                .raw_yield => |res| iteratorUnpackResult(rt, res),
+            };
+        }
+        if (nat == &iterator_next and obj.kind == .iterator and
+            obj.kind.iterator.kind != .for_in and obj.kind.iterator.kind != .async_from_sync)
+        {
+            return iteratorNextVal(rt, obj);
+        }
+        if (nat == &iterator_wrap_next and obj.kind == .iterator and obj.kind.iterator.kind == .wrap) {
+            return iteratorWrapNextVal(rt, obj);
+        }
+    }
+    const res = try rt.callCallable(next_method, iter, &.{});
+    return iteratorUnpackResult(rt, res);
+}
+
 fn makeIterResult(rt: *Runtime, val: Value, done: bool) Error!Value {
-    const r = try builtins.realm(rt);
-    var root_buf = [_]Value{ val, .undefined };
-    var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
-    try roots.register(rt);
-    defer roots.unregister(rt);
-    const o = try rt.heap.newObject(r.object_prototype);
-    root_buf[1] = Value.fromObject(o);
-    try object.define(rt, o, try object.named(rt, "value"), val);
-    try object.define(rt, o, try object.named(rt, "done"), Value.fromBool(done));
-    return Value.fromObject(o);
+    return iterResult(rt, val, done);
 }
 
 fn iteratorFrom(rt: *Runtime, _: Value, args: []const Value) Error!Value {
@@ -285,6 +302,7 @@ fn iteratorFrom(rt: *Runtime, _: Value, args: []const Value) Error!Value {
 }
 
 fn iteratorWrapNextVal(rt: *Runtime, iter: *Object) Error!?Value {
+    try rt.checkNativeStack();
     const env = iter.kind.iterator.target.asObject();
     return iteratorStepDirect(rt, env.kind.array.items[0], env.kind.array.items[1]);
 }
@@ -446,6 +464,7 @@ fn iteratorFlatMap(rt: *Runtime, this: Value, args: []const Value) Error!Value {
 }
 
 fn iteratorHelperNextVal(rt: *Runtime, iter: *Object) Error!?Value {
+    try rt.checkNativeStack();
     const env = iter.kind.iterator.target.asObject();
     const state = env.kind.array.items[5].asNumber();
     if (state == 2.0) return null;
@@ -939,24 +958,59 @@ fn hasUnmodifiedArrayIterator(r: *const builtins.Realm) bool {
     }
 }
 
+/// Returns true iff `GeneratorPrototype.next` is the unmodified built-in `&generator_next`,
+/// `GeneratorPrototype.__proto__ === Iterator.prototype` with no own `Symbol.iterator`, and
+/// `Iterator.prototype[Symbol.iterator]` is `&iterator_self`. Zero allocations.
+fn hasUnmodifiedGeneratorIterator(r: *const builtins.Realm) bool {
+    const gp = r.generator_prototype;
+    if (gp.proto != r.iterator_prototype) return false;
+    const sym_iter = r.iterator_prototype.props.get(heap_mod.PropKey.fromSymbol(r.sym_iterator)) orelse return false;
+    if (sym_iter.is_accessor or !sym_iter.value.isNative() or sym_iter.value.asNative() != &iterator_self) {
+        return false;
+    }
+    if (gp.props.get(heap_mod.PropKey.fromSymbol(r.sym_iterator)) != null) return false;
+    switch (gp.props) {
+        .shaped => |sh| {
+            var cur: ?*const heap_mod.Shape = sh.shape;
+            while (cur) |s| : (cur = s.parent) {
+                if (s.count == 0) return false;
+                if (isAsciiKey(s.key, "next")) {
+                    const val = gp.props.getShapedSlot(s.slot);
+                    return val.isNative() and val.asNative() == &generator_next;
+                }
+            }
+            return false;
+        },
+        .dict => return false,
+    }
+}
+
 pub fn getIterator(rt: *Runtime, iterable: Value) Error!*Object {
     if (iterable.isUndefined() or iterable.isNull()) {
         return rt.throw(.TypeError, &.{.{ .ascii = "value is not iterable" }});
     }
     const r = try builtins.realm(rt);
 
-    // Dense-array fast path: skip ValueRoots, property lookups, Symbol.iterator callCallable,
-    // and "next" interning when Array.prototype[Symbol.iterator] and ArrayIterator.prototype.next
-    // are unmodified built-ins.
+    // Dense-array and sync-generator fast paths: skip ValueRoots, property lookups,
+    // Symbol.iterator callCallable, and "next" interning when prototypes are unmodified.
     if (iterable.isObject()) {
-        const arr = iterable.asObject();
-        if (arr.kind == .array and
-            arr.proto == r.array_prototype and
-            !arr.has_index_overrides and
-            arr.props.get(heap_mod.PropKey.fromSymbol(r.sym_iterator)) == null and
+        const obj = iterable.asObject();
+        if (obj.kind == .array and
+            obj.proto == r.array_prototype and
+            !obj.has_index_overrides and
+            obj.props.get(heap_mod.PropKey.fromSymbol(r.sym_iterator)) == null and
             hasUnmodifiedArrayIterator(r))
         {
             return rt.heap.newIterator(r.array_iterator_prototype, iterable, .array_values);
+        }
+        if (obj.kind == .generator and
+            !obj.kind.generator.is_async and
+            obj.props.count() == 0 and
+            (obj.proto == r.generator_prototype or
+                (obj.proto != null and obj.proto.?.proto == r.generator_prototype and obj.proto.?.props.count() == 0)) and
+            hasUnmodifiedGeneratorIterator(r))
+        {
+            return rt.heap.newCustomIterator(r.iterator_prototype, iterable, Value.fromNative(&generator_next));
         }
     }
 
@@ -1135,7 +1189,7 @@ pub fn iteratorNextVal(rt: *Runtime, iter: *Object) Error!?Value {
             return match_val;
         },
         .custom => {
-            var root_buf = [_]Value{ Value.fromObject(iter), .undefined };
+            var root_buf = [_]Value{Value.fromObject(iter)};
             var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
             try roots.register(rt);
             defer roots.unregister(rt);
@@ -1149,14 +1203,8 @@ pub fn iteratorNextVal(rt: *Runtime, iter: *Object) Error!?Value {
             if (!it.next_method.isFunction()) {
                 return rt.throw(.TypeError, &.{.{ .ascii = "iterator.next is not a function" }});
             }
-            const res = try rt.callCallable(it.next_method, it.target, &.{});
-            root_buf[1] = res;
-            if (!res.isObjectLike()) {
-                return rt.throw(.TypeError, &.{.{ .ascii = "Iterator result is not an object" }});
-            }
-            const done_val = try object.get(rt, res, try object.named(rt, "done"));
-            if (!ops.toBoolean(done_val)) {
-                return try object.get(rt, res, try object.named(rt, "value"));
+            if (try iteratorStepDirect(rt, it.target, it.next_method)) |v| {
+                return v;
             }
             it.next_method = .undefined;
         },
@@ -1229,10 +1277,24 @@ pub fn iteratorClose(rt: *Runtime, iter: *Object, is_throw: bool) Error!void {
 /// `{ value, done }`.
 pub fn iterResult(rt: *Runtime, value: Value, done: bool) Error!Value {
     const r = try builtins.realm(rt);
+    var root_buf = [_]Value{ value, .undefined };
+    var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
+    try roots.register(rt);
+    defer roots.unregister(rt);
     const out = try rt.heap.newObject(r.object_prototype);
-    try object.define(rt, out, try object.named(rt, "value"), value);
+    root_buf[1] = Value.fromObject(out);
+    try object.define(rt, out, try object.named(rt, "value"), root_buf[0]);
     try object.define(rt, out, try object.named(rt, "done"), Value.fromBool(done));
     return Value.fromObject(out);
+}
+
+fn yieldStarEmitValue(rt: *Runtime, v: Value) Error!YieldStarStep {
+    if (coroutine.isUnboxedStepActive()) {
+        coroutine.markLastYieldUnboxed();
+        return .{ .value = v, .kind = .yield };
+    }
+    coroutine.clearLastYieldUnboxed();
+    return .{ .value = try iterResult(rt, v, false), .kind = .yield };
 }
 
 /// One round of `yield*` (D67, spec 14.4.14): forwards `received` to the inner iterator's
@@ -1251,6 +1313,37 @@ pub fn yieldStarStep(rt: *Runtime, iter: *Object, received: Value, mode: corouti
     try roots.register(rt);
     defer roots.unregister(rt);
 
+    if (mode == .next) {
+        if (it.kind != .custom) {
+            if (try iteratorNextVal(rt, iter)) |v| return yieldStarEmitValue(rt, v);
+            return .{ .value = .undefined, .kind = .done };
+        }
+        if (it.next_method.isNative() and inner.isObject()) {
+            const nat = it.next_method.asNative();
+            const obj = inner.asObject();
+            if (nat == &generator_next and obj.kind == .generator and !obj.kind.generator.is_async) {
+                return switch (try coroutine.resumeGeneratorUnboxed(rt, obj, .next, received)) {
+                    .yielded => |v| yieldStarEmitValue(rt, v),
+                    .raw_yield => |res| blk: {
+                        coroutine.clearLastYieldUnboxed();
+                        break :blk .{ .value = res, .kind = .yield };
+                    },
+                    .returned => |v| .{ .value = v, .kind = .done },
+                };
+            }
+            if (nat == &iterator_helper_next and obj.kind == .iterator and obj.kind.iterator.kind == .helper) {
+                if (try iteratorHelperNextVal(rt, obj)) |v| return yieldStarEmitValue(rt, v);
+                return .{ .value = .undefined, .kind = .done };
+            }
+            if (nat == &iterator_next and obj.kind == .iterator and
+                obj.kind.iterator.kind != .for_in and obj.kind.iterator.kind != .async_from_sync)
+            {
+                if (try iteratorNextVal(rt, obj)) |v| return yieldStarEmitValue(rt, v);
+                return .{ .value = .undefined, .kind = .done };
+            }
+        }
+    }
+
     const method_fn: Value = switch (mode) {
         .next => if (it.kind == .custom) it.next_method else Value.fromNative(&iterator_next),
         .throw, .@"return" => try object.get(rt, inner, try object.named(rt, if (mode == .throw) "throw" else "return")),
@@ -1268,7 +1361,10 @@ pub fn yieldStarStep(rt: *Runtime, iter: *Object, received: Value, mode: corouti
     const res = try rt.callCallable(method_fn, inner, &.{received});
     root_buf[3] = res;
     if (!res.isObjectLike()) return rt.throw(.TypeError, &.{.{ .ascii = "Iterator result is not an object" }});
-    if (!ops.toBoolean(try object.get(rt, res, try object.named(rt, "done")))) return .{ .value = res, .kind = .yield };
+    if (!ops.toBoolean(try object.get(rt, res, try object.named(rt, "done")))) {
+        coroutine.clearLastYieldUnboxed();
+        return .{ .value = res, .kind = .yield };
+    }
     const v = try object.get(rt, res, try object.named(rt, "value"));
     return .{ .value = v, .kind = if (mode == .@"return") .@"return" else .done };
 }
@@ -1860,6 +1956,98 @@ test "ES2026 Iterator.concat and Iterator.prototype.join: VM and treewalk parity
         \\log:get:A|get:B|created|open:A|v1:1|close:A|after:true
         \\sepErr:sep:true:false
         \\elemErr:elem:true
+        \\
+    );
+}
+
+test "unboxed iterator stepping: yield*, helpers, custom inner results, and monkey-patching" {
+    try runIterTestSource(
+        \\// 1. Nested yield* + Iterator helpers + re-entrant boxed .next() inside callback
+        \\function* leaf(n) { yield n; yield n + 1; return n * 10; }
+        \\function* mid(n) { const r = yield* leaf(n); yield r; }
+        \\function* outer() { yield* mid(1); yield* mid(5); }
+        \\function* side() { yield* leaf(20); }
+        \\const sideIter = side();
+        \\const vals = outer()
+        \\  .map((v, i) => {
+        \\    const s = i === 1 ? sideIter.next() : null;
+        \\    return s ? v + s.value + (s.done ? 1000 : 0) : v;
+        \\  })
+        \\  .filter((v) => v % 2 === 0 || v > 10)
+        \\  .take(5)
+        \\  .toArray();
+        \\print("nested:" + vals.join(","));
+        \\
+        \\// 2. yield* delegating to custom iterator preserves exact result object & getters
+        \\let doneReads = 0;
+        \\let valReads = 0;
+        \\const custom = {
+        \\  [Symbol.iterator]() {
+        \\    let i = 0;
+        \\    return {
+        \\      next() {
+        \\        if (i++ === 0) {
+        \\          return {
+        \\            extra: 77,
+        \\            get done() { doneReads++; return false; },
+        \\            get value() { valReads++; return 42; },
+        \\          };
+        \\        }
+        \\        return { done: true, value: 99 };
+        \\      },
+        \\    };
+        \\  },
+        \\};
+        \\function* wrapCustom() { return yield* custom; }
+        \\function* wrapCustom2() { return yield* wrapCustom(); }
+        \\const g1 = wrapCustom2();
+        \\const r1 = g1.next();
+        \\const r2 = g1.next();
+        \\print("customBoxed:" + r1.extra + ":" + r1.value + ":" + r2.value + ":" + r2.done + ":" + doneReads + ":" + valReads);
+        \\
+        \\// Same custom iterator consumed through unboxed helper pipeline
+        \\doneReads = 0;
+        \\valReads = 0;
+        \\const r3 = wrapCustom2().map((x) => x + 1).toArray();
+        \\print("customUnboxed:" + r3.join(",") + ":" + doneReads + ":" + valReads);
+        \\
+        \\// 3. Monkey-patched %GeneratorPrototype%.next is honored
+        \\const genProto = Object.getPrototypeOf(leaf.prototype);
+        \\const origGenNext = genProto.next;
+        \\let genPatchCalls = 0;
+        \\genProto.next = function(arg) {
+        \\  genPatchCalls++;
+        \\  const r = origGenNext.call(this, arg);
+        \\  return r.done ? r : { value: r.value * 100, done: false };
+        \\};
+        \\try {
+        \\  const patchedGen = leaf(2).map((x) => x + 1).toArray();
+        \\  print("genPatch:" + patchedGen.join(",") + ":" + genPatchCalls);
+        \\} finally {
+        \\  genProto.next = origGenNext;
+        \\}
+        \\
+        \\// 4. Monkey-patched %IteratorHelperPrototype%.next is honored
+        \\const helperProto = Object.getPrototypeOf([1].values().map((x) => x));
+        \\const origHelperNext = helperProto.next;
+        \\let helperPatchCalls = 0;
+        \\helperProto.next = function() {
+        \\  helperPatchCalls++;
+        \\  const r = origHelperNext.call(this);
+        \\  return r.done ? r : { value: r.value + 5, done: false };
+        \\};
+        \\try {
+        \\  const patchedHelper = [1, 2].values().map((x) => x * 2).toArray();
+        \\  print("helperPatch:" + patchedHelper.join(",") + ":" + helperPatchCalls);
+        \\} finally {
+        \\  helperProto.next = origHelperNext;
+        \\}
+    ,
+        \\nested:22,10,6,50
+        \\customBoxed:77:42:99:true:1:1
+        \\customUnboxed:43:2:1
+        \\genPatch:201,301:3
+        \\helperPatch:7,9:3
         \\
     );
 }

@@ -477,6 +477,37 @@ fn dvElemSize(comptime elem: DataViewElem) usize {
 }
 
 fn dvGet(comptime elem: DataViewElem, rt: *Runtime, this: Value, args: []const Value) Error!Value {
+    const is_bigint = (elem == .bigint64 or elem == .biguint64);
+    if (!is_bigint and this.isObject() and this.asObject().kind == .data_view and (args.len == 0 or args[0].isNumber())) {
+        const idx_f = if (args.len == 0) 0.0 else args[0].asNumber();
+        if (idx_f >= 0.0 and idx_f <= 4294967295.0) {
+            const get_idx: usize = @intFromFloat(@trunc(idx_f));
+            const dv = this.asObject().kind.data_view;
+            const ab = dv.buffer.kind.array_buffer;
+            const size = dvElemSize(elem);
+            if (!ab.detached and dv.byte_length >= size and get_idx <= dv.byte_length - size) {
+                const bytes = ab.data[dv.byte_offset + get_idx ..];
+                const little = if (args.len > 1) ops.toBoolean(args[1]) else false;
+                const endian: std.builtin.Endian = if (little) .little else .big;
+                return Value.fromNumber(switch (elem) {
+                    .int8 => @floatFromInt(@as(i8, @bitCast(bytes[0]))),
+                    .uint8 => @floatFromInt(bytes[0]),
+                    .int16 => @floatFromInt(std.mem.readInt(i16, bytes[0..2], endian)),
+                    .uint16 => @floatFromInt(std.mem.readInt(u16, bytes[0..2], endian)),
+                    .int32 => @floatFromInt(std.mem.readInt(i32, bytes[0..4], endian)),
+                    .uint32 => @floatFromInt(std.mem.readInt(u32, bytes[0..4], endian)),
+                    .float16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bytes[0..2], endian)))),
+                    .float32 => @floatCast(@as(f32, @bitCast(std.mem.readInt(u32, bytes[0..4], endian)))),
+                    .float64 => @bitCast(std.mem.readInt(u64, bytes[0..8], endian)),
+                    .bigint64, .biguint64 => comptime unreachable,
+                });
+            }
+        }
+    }
+    return dvGetSlow(elem, rt, this, args);
+}
+
+noinline fn dvGetSlow(comptime elem: DataViewElem, rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const o = try requireDataView(rt, this);
     var root_buf = [_]Value{this};
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
@@ -511,6 +542,45 @@ fn dvGet(comptime elem: DataViewElem, rt: *Runtime, this: Value, args: []const V
 }
 
 fn dvSet(comptime elem: DataViewElem, rt: *Runtime, this: Value, args: []const Value) Error!Value {
+    const is_bigint = (elem == .bigint64 or elem == .biguint64);
+    if (!is_bigint and this.isObject() and this.asObject().kind == .data_view and args.len >= 2 and args[0].isNumber() and args[1].isNumber()) {
+        const idx_f = args[0].asNumber();
+        if (idx_f >= 0.0 and idx_f <= 4294967295.0) {
+            const get_idx: usize = @intFromFloat(@trunc(idx_f));
+            const dv = this.asObject().kind.data_view;
+            const ab = dv.buffer.kind.array_buffer;
+            const size = dvElemSize(elem);
+            if (!ab.detached and dv.byte_length >= size and get_idx <= dv.byte_length - size) {
+                const n = args[1].asNumber();
+                const little = if (args.len > 2) ops.toBoolean(args[2]) else false;
+                const bytes = ab.data[dv.byte_offset + get_idx ..];
+                const endian: std.builtin.Endian = if (little) .little else .big;
+                switch (elem) {
+                    .int8 => bytes[0] = @bitCast(@as(i8, @truncate(ops.toInt32(n)))),
+                    .uint8 => bytes[0] = @truncate(ops.toUint32(n)),
+                    .int16 => std.mem.writeInt(i16, bytes[0..2], @truncate(ops.toInt32(n)), endian),
+                    .uint16 => std.mem.writeInt(u16, bytes[0..2], @truncate(ops.toUint32(n)), endian),
+                    .int32 => std.mem.writeInt(i32, bytes[0..4], ops.toInt32(n), endian),
+                    .uint32 => std.mem.writeInt(u32, bytes[0..4], ops.toUint32(n), endian),
+                    .float16 => {
+                        const f: f16 = @floatCast(n);
+                        std.mem.writeInt(u16, bytes[0..2], @bitCast(f), endian);
+                    },
+                    .float32 => {
+                        const f: f32 = @floatCast(n);
+                        std.mem.writeInt(u32, bytes[0..4], @bitCast(f), endian);
+                    },
+                    .float64 => std.mem.writeInt(u64, bytes[0..8], @bitCast(n), endian),
+                    .bigint64, .biguint64 => comptime unreachable,
+                }
+                return .undefined;
+            }
+        }
+    }
+    return dvSetSlow(elem, rt, this, args);
+}
+
+noinline fn dvSetSlow(comptime elem: DataViewElem, rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const o = try requireDataView(rt, this);
     var root_buf = [_]Value{this};
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
@@ -1203,17 +1273,64 @@ fn typedArraySpeciesCreate(rt: *Runtime, exemplar: *Object, args: []const Value,
     return dst;
 }
 
+fn hasDefaultSpecies(r: *const builtins.Realm, v: *const builtins.ViewsRealm, o: *const Object, kind: heap_mod.TypedArrayKind) bool {
+    const idx: usize = @backingInt(kind);
+    const proto = v.typed_array_prototypes[idx] orelse return false;
+    const ns = v.typed_array_namespaces[idx] orelse return false;
+    if (o.proto != proto or o.props.count() != 0) return false;
+    if (proto.props != .shaped) return false;
+    const ctor_val = proto.props.shaped.inline_slots[0];
+    if (!ctor_val.isNative() or ctor_val.asNative() != &builtins.typed_array_ctors[idx]) return false;
+    const sym_key = heap_mod.PropKey.fromSymbol(r.sym_species);
+    if (ns.props.contains(sym_key)) return false;
+    const sp = v.typed_array_namespace.props.get(sym_key) orelse return false;
+    if (!sp.is_accessor) return false;
+    return sp.value.isNative() and sp.value.asNative() == &common.species_getter;
+}
+
+inline fn relativeIndexNum(v: Value, len: usize, default_val: usize) usize {
+    if (v.isUndefined()) return default_val;
+    const n_raw = v.asNumber();
+    const n = if (std.math.isNan(n_raw) or n_raw == 0.0) 0.0 else @trunc(n_raw);
+    const len_f: f64 = @floatFromInt(len);
+    if (n < 0.0) {
+        const res = len_f + n;
+        return if (res <= 0.0) 0 else @intFromFloat(res);
+    }
+    return if (n >= len_f) len else @intFromFloat(n);
+}
+
 fn taSubarray(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const o = try requireTypedArray(rt, this);
     const ta = o.kind.typed_array;
+    const arg0 = common.arg(args, 0);
+    const arg1 = common.arg(args, 1);
+    if (!ta.buffer.kind.array_buffer.detached and
+        (arg0.isUndefined() or arg0.isNumber()) and
+        (arg1.isUndefined() or arg1.isNumber()))
+    {
+        if (rt.realm) |*r| {
+            if (r.views) |*v| {
+                if (hasDefaultSpecies(r, v, o, ta.kind)) {
+                    const src_len = ta.length;
+                    const begin_idx = relativeIndexNum(arg0, src_len, 0);
+                    const end_idx = relativeIndexNum(arg1, src_len, src_len);
+                    const new_len = if (end_idx > begin_idx) end_idx - begin_idx else 0;
+                    const new_off = ta.byte_offset + begin_idx * ta.kind.bytesPerElement();
+                    const proto = v.typed_array_prototypes[@backingInt(ta.kind)].?;
+                    return Value.fromObject(try rt.heap.newTypedArray(proto, ta.buffer, ta.kind, new_off, new_len));
+                }
+            }
+        }
+    }
     var root_buf = [_]Value{this};
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
 
     const src_len: usize = if (ta.buffer.kind.array_buffer.detached) 0 else ta.length;
-    const begin_idx = try relativeIndex(rt, common.arg(args, 0), src_len, 0);
-    const end_idx = try relativeIndex(rt, common.arg(args, 1), src_len, src_len);
+    const begin_idx = try relativeIndex(rt, arg0, src_len, 0);
+    const end_idx = try relativeIndex(rt, arg1, src_len, src_len);
     const new_len = if (end_idx > begin_idx) end_idx - begin_idx else 0;
     const new_off = ta.byte_offset + begin_idx * ta.kind.bytesPerElement();
     const dst = try typedArraySpeciesCreate(rt, o, &.{

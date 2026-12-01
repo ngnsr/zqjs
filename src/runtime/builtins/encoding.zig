@@ -415,6 +415,63 @@ fn teEncode(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     if (input.isUndefined()) {
         return Value.fromObject(try allocateUint8Array(rt, 0));
     }
+    // Single-pass stack-buffer fast path for short String inputs (no ValueRoots or 2nd pass).
+    if (input.isString()) {
+        const units = input.asString().units;
+        if (units.len <= 170) {
+            var stack_buf: [512]u8 = undefined;
+            var pos: usize = 0;
+            var i: usize = 0;
+            while (i < units.len) {
+                const u = units[i];
+                if (u < 0x80) {
+                    stack_buf[pos] = @intCast(u);
+                    pos += 1;
+                    i += 1;
+                } else if (u < 0x800) {
+                    stack_buf[pos] = @intCast(0xC0 | (u >> 6));
+                    stack_buf[pos + 1] = @intCast(0x80 | (u & 0x3F));
+                    pos += 2;
+                    i += 1;
+                } else if (u >= 0xD800 and u <= 0xDBFF) {
+                    if (i + 1 < units.len) {
+                        const lo = units[i + 1];
+                        if (lo >= 0xDC00 and lo <= 0xDFFF) {
+                            const cp: u21 = 0x10000 + ((@as(u21, u - 0xD800) << 10) | @as(u21, lo - 0xDC00));
+                            stack_buf[pos] = @intCast(0xF0 | (cp >> 18));
+                            stack_buf[pos + 1] = @intCast(0x80 | ((cp >> 12) & 0x3F));
+                            stack_buf[pos + 2] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+                            stack_buf[pos + 3] = @intCast(0x80 | (cp & 0x3F));
+                            pos += 4;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    stack_buf[pos] = 0xEF;
+                    stack_buf[pos + 1] = 0xBF;
+                    stack_buf[pos + 2] = 0xBD;
+                    pos += 3;
+                    i += 1;
+                } else if (u >= 0xDC00 and u <= 0xDFFF) {
+                    stack_buf[pos] = 0xEF;
+                    stack_buf[pos + 1] = 0xBF;
+                    stack_buf[pos + 2] = 0xBD;
+                    pos += 3;
+                    i += 1;
+                } else {
+                    stack_buf[pos] = @intCast(0xE0 | (u >> 12));
+                    stack_buf[pos + 1] = @intCast(0x80 | ((u >> 6) & 0x3F));
+                    stack_buf[pos + 2] = @intCast(0x80 | (u & 0x3F));
+                    pos += 3;
+                    i += 1;
+                }
+            }
+            const ta = try allocateUint8Array(rt, pos);
+            const dst = ta.kind.typed_array.buffer.kind.array_buffer.data;
+            @memcpy(dst[0..pos], stack_buf[0..pos]);
+            return Value.fromObject(ta);
+        }
+    }
     const str = try common.toStringObj(rt, input);
     var root_buf = [_]Value{Value.fromString(str)};
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
@@ -604,6 +661,22 @@ fn appendCodePoint(rt: *Runtime, out: *std.ArrayList(u16), state: *DecoderState,
     }
 }
 
+fn appendCodePointBuf(out: []u16, out_len: *usize, state: *DecoderState, cp: u21) void {
+    if (!state.ignore_bom and !state.bom_seen) {
+        state.bom_seen = true;
+        if (cp == 0xFEFF) return;
+    }
+    if (cp <= 0xFFFF) {
+        out[out_len.*] = @intCast(cp);
+        out_len.* += 1;
+    } else {
+        const adj = cp - 0x10000;
+        out[out_len.*] = @intCast(0xD800 + (adj >> 10));
+        out[out_len.* + 1] = @intCast(0xDC00 + (adj & 0x3FF));
+        out_len.* += 2;
+    }
+}
+
 fn tdDecode(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const td = try requireTextDecoder(rt, this, "decode");
     const input = common.arg(args, 0);
@@ -616,6 +689,134 @@ fn tdDecode(rt: *Runtime, this: Value, args: []const Value) Error!Value {
         switch (input.asObject().kind) {
             .array_buffer, .typed_array, .data_view => {},
             else => return rt.throw(.TypeError, &.{.{ .ascii = "The \"input\" argument must be an instance of ArrayBuffer or ArrayBufferView" }}),
+        }
+    }
+
+    // Fast path: non-streaming decode with no options object (no getter can run, no ValueRoots needed).
+    if ((opts.isUndefined() or opts.isNull()) and td.state.bytes_needed == 0) {
+        const bytes: []const u8 = if (input.isUndefined())
+            &[_]u8{}
+        else switch (input.asObject().kind) {
+            .array_buffer => |ab| blk: {
+                if (ab.detached) return rt.throw(.TypeError, &.{.{ .ascii = "Cannot decode a detached ArrayBuffer" }});
+                break :blk ab.data;
+            },
+            .typed_array => |ta| blk: {
+                const ab = ta.buffer.kind.array_buffer;
+                if (ab.detached) return rt.throw(.TypeError, &.{.{ .ascii = "Cannot decode a detached ArrayBuffer" }});
+                const byte_len = ta.length * ta.kind.bytesPerElement();
+                break :blk ab.data[ta.byte_offset .. ta.byte_offset + byte_len];
+            },
+            .data_view => |dv| blk: {
+                const ab = dv.buffer.kind.array_buffer;
+                if (ab.detached) return rt.throw(.TypeError, &.{.{ .ascii = "Cannot decode a detached ArrayBuffer" }});
+                break :blk ab.data[dv.byte_offset .. dv.byte_offset + dv.byte_length];
+            },
+            else => unreachable,
+        };
+
+        var all_ascii = true;
+        for (bytes) |b| {
+            if (b >= 0x80) {
+                all_ascii = false;
+                break;
+            }
+        }
+        if (all_ascii) {
+            if (td.state.bom_seen) {
+                var reset_state = td.state;
+                reset_state.resetStream();
+                const r = try builtins.realm(rt);
+                try rt.heap.weakMapSet(r.text_decoders, .{ .obj = &td.obj.obj }, reset_state.toValue());
+            }
+            return Value.fromString(try rt.heap.ascii(bytes));
+        }
+
+        if (bytes.len <= 256 and bytes.len + 1 <= rt.heap.max_string_length) {
+            var state = td.state;
+            var stack_out: [257]u16 = undefined;
+            var out_len: usize = 0;
+            var i: usize = 0;
+            while (i < bytes.len) {
+                const b = bytes[i];
+                if (state.bytes_needed == 0) {
+                    i += 1;
+                    if (b <= 0x7F) {
+                        if (!state.ignore_bom and !state.bom_seen) state.bom_seen = true;
+                        stack_out[out_len] = b;
+                        out_len += 1;
+                    } else if (b >= 0xC2 and b <= 0xDF) {
+                        state.bytes_needed = 1;
+                        state.bytes_seen = 0;
+                        state.lower_mode = 0;
+                        state.upper_mode = 0;
+                        state.code_point = b & 0x1F;
+                    } else if (b >= 0xE0 and b <= 0xEF) {
+                        state.bytes_needed = 2;
+                        state.bytes_seen = 0;
+                        state.lower_mode = if (b == 0xE0) 1 else 0;
+                        state.upper_mode = if (b == 0xED) 1 else 0;
+                        state.code_point = b & 0x0F;
+                    } else if (b >= 0xF0 and b <= 0xF4) {
+                        state.bytes_needed = 3;
+                        state.bytes_seen = 0;
+                        state.lower_mode = if (b == 0xF0) 2 else 0;
+                        state.upper_mode = if (b == 0xF4) 2 else 0;
+                        state.code_point = b & 0x07;
+                    } else {
+                        if (state.fatal) {
+                            state.resetStream();
+                            if (@as(u32, @bitCast(state)) != @as(u32, @bitCast(td.state))) {
+                                const r = try builtins.realm(rt);
+                                try rt.heap.weakMapSet(r.text_decoders, .{ .obj = &td.obj.obj }, state.toValue());
+                            }
+                            return rt.throw(.TypeError, &.{.{ .ascii = "The encoded data was not valid for encoding utf-8" }});
+                        }
+                        appendCodePointBuf(&stack_out, &out_len, &state, 0xFFFD);
+                    }
+                } else {
+                    if (b < state.lowerBound() or b > state.upperBound()) {
+                        state.resetSequence();
+                        if (state.fatal) {
+                            state.resetStream();
+                            if (@as(u32, @bitCast(state)) != @as(u32, @bitCast(td.state))) {
+                                const r = try builtins.realm(rt);
+                                try rt.heap.weakMapSet(r.text_decoders, .{ .obj = &td.obj.obj }, state.toValue());
+                            }
+                            return rt.throw(.TypeError, &.{.{ .ascii = "The encoded data was not valid for encoding utf-8" }});
+                        }
+                        appendCodePointBuf(&stack_out, &out_len, &state, 0xFFFD);
+                    } else {
+                        i += 1;
+                        state.lower_mode = 0;
+                        state.upper_mode = 0;
+                        state.code_point = (state.code_point << 6) | @as(u21, b & 0x3F);
+                        state.bytes_seen += 1;
+                        if (state.bytes_seen == state.bytes_needed) {
+                            const cp = state.code_point;
+                            state.resetSequence();
+                            appendCodePointBuf(&stack_out, &out_len, &state, cp);
+                        }
+                    }
+                }
+            }
+            if (state.bytes_needed != 0) {
+                if (state.fatal) {
+                    state.resetStream();
+                    if (@as(u32, @bitCast(state)) != @as(u32, @bitCast(td.state))) {
+                        const r = try builtins.realm(rt);
+                        try rt.heap.weakMapSet(r.text_decoders, .{ .obj = &td.obj.obj }, state.toValue());
+                    }
+                    return rt.throw(.TypeError, &.{.{ .ascii = "The encoded data was not valid for encoding utf-8" }});
+                }
+                appendCodePointBuf(&stack_out, &out_len, &state, 0xFFFD);
+            }
+            state.resetStream();
+            if (@as(u32, @bitCast(state)) != @as(u32, @bitCast(td.state))) {
+                const r = try builtins.realm(rt);
+                try rt.heap.weakMapSet(r.text_decoders, .{ .obj = &td.obj.obj }, state.toValue());
+            }
+            return Value.fromString(try rt.heap.newString(&.{.{ .utf16 = stack_out[0..out_len] }}));
         }
     }
 

@@ -28,6 +28,7 @@ pub const Outcome = union(enum) {
 pub const ResumeMode = heap.ResumeMode;
 
 pub const ResumeFn = *const fn (engine: *anyopaque, val: Value, mode: ResumeMode) Error!Outcome;
+pub const DelegateResumeFn = *const fn (engine: *anyopaque, val: Value, is_throw: bool) Error!Outcome;
 
 const CoroutineRoots = struct {
     promise: ?*heap.Object,
@@ -237,8 +238,57 @@ pub fn startGenerator(
     return Value.fromObject(try rt.heap.newGenerator(proto, co, is_async));
 }
 
+pub const LazyFirstStepFn = *const fn (rt: *Runtime, lazy: *const heap.LazyGenStart, out_co: *?*Coroutine) Error!Outcome;
+
+/// Lazy sync generator start (D67): skips eager `Coroutine` and `Vm` allocation when the
+/// generator has no parameter prologue before `generator_start`. The `Coroutine` and heap
+/// `Vm` are materialized on the first `next()` only if the body actually suspends at `yield`.
+pub fn startLazyGenerator(
+    rt: *Runtime,
+    closure: *heap.Closure,
+    this: ?Value,
+    args: []const Value,
+    first_step: LazyFirstStepFn,
+) Error!Value {
+    try rt.checkNativeStack();
+    var root_buf: [2 + heap.LazyGenStart.max_args]Value = .{
+        Value.fromClosure(closure),
+        this orelse .undefined,
+        .undefined,
+        .undefined,
+        .undefined,
+    };
+    for (args, 0..) |a, i| root_buf[2 + i] = a;
+    var roots: rt_mod.ValueRoots = .{ .values = root_buf[0 .. 2 + args.len] };
+    try roots.register(rt);
+    defer roots.unregister(rt);
+
+    const proto: *heap.Object = if (closure.meta) |m| blk: {
+        if (m.props.count() == 0) {
+            if (m.prototype) |pv| if (pv.isObject()) break :blk pv.asObject();
+        }
+        const r = try builtins.realm(rt);
+        const proto_val = try object.get(rt, root_buf[0], try object.named(rt, "prototype"));
+        break :blk if (proto_val.isObject()) proto_val.asObject() else r.generator_prototype;
+    } else blk: {
+        const r = try builtins.realm(rt);
+        const proto_val = try object.get(rt, root_buf[0], try object.named(rt, "prototype"));
+        break :blk if (proto_val.isObject()) proto_val.asObject() else r.generator_prototype;
+    };
+    var lazy: heap.LazyGenStart = .{
+        .closure = closure,
+        .first_step = @ptrCast(first_step),
+        .this_val = this orelse .undefined,
+        .argc = @intCast(args.len),
+        .has_this = this != null,
+    };
+    @memcpy(lazy.args[0..args.len], args);
+    return Value.fromObject(try rt.heap.newLazyGenerator(proto, lazy));
+}
+
 threadlocal var unboxed_step_active: bool = false;
 threadlocal var last_yield_was_unboxed: bool = false;
+threadlocal var last_yield_delegate: ?*heap.Object = null;
 
 pub fn isUnboxedStepActive() bool {
     return unboxed_step_active;
@@ -250,6 +300,11 @@ pub fn markLastYieldUnboxed() void {
 
 pub fn clearLastYieldUnboxed() void {
     last_yield_was_unboxed = false;
+    last_yield_delegate = null;
+}
+
+pub fn setLastYieldDelegate(gen: *heap.Object) void {
+    last_yield_delegate = gen;
 }
 
 pub const UnboxedGenStep = union(enum) {
@@ -264,59 +319,20 @@ pub const UnboxedGenStep = union(enum) {
 /// `%GeneratorPrototype%.next/throw/return` on generator `gen` (D67): the iterator result,
 /// or the raw inner result of a `yield*`.
 pub fn resumeGenerator(rt: *Runtime, gen: *heap.Object, mode: ResumeMode, val: Value) Error!Value {
-    const g = gen.kind.generator;
-    switch (g.state) {
-        .executing => return rt.throw(.TypeError, &.{.{ .ascii = "Generator is already running" }}),
-        .suspended_start => if (mode != .next) completeGenerator(rt, gen),
-        .suspended_yield, .completed => {},
-        .awaiting_return => return rt.bug("a sync generator awaiting return"),
-    }
-    if (g.state == .completed) return switch (mode) {
-        .next => builtins.iterResult(rt, .undefined, true),
-        .@"return" => builtins.iterResult(rt, val, true),
-        .throw => rt.throwValue(val),
+    return switch (try resumeGeneratorImpl(rt, gen, mode, val, false)) {
+        .yielded => |v| builtins.iterResult(rt, v, false),
+        .raw_yield => |res| res,
+        .returned => |v| builtins.iterResult(rt, v, true),
     };
-    const co = g.co.?;
-    const eng = co.engine orelse return rt.bug("a suspended generator without an engine");
-    try rt.checkNativeStack(); // D60; the generator stays suspended on a fault
-    g.state = .executing;
-    co.state = .running;
-    errdefer {
-        last_yield_was_unboxed = false;
-        completeGenerator(rt, gen);
-    }
-    const prev_unboxed = unboxed_step_active;
-    unboxed_step_active = false;
-    defer unboxed_step_active = prev_unboxed;
-    const resume_fn: ResumeFn = @ptrCast(@alignCast(co.vtable.@"resume"));
-    switch (try resume_fn(eng, val, mode)) {
-        .yielded => |y| {
-            const was_unboxed = last_yield_was_unboxed;
-            last_yield_was_unboxed = false;
-            try suspendGenerator(rt, co);
-            g.state = .suspended_yield;
-            if (y.raw and !was_unboxed) return y.value;
-            return builtins.iterResult(rt, y.value, false);
-        },
-        .returned => |v| {
-            last_yield_was_unboxed = false;
-            completeGenerator(rt, gen);
-            return builtins.iterResult(rt, v, true);
-        },
-        .threw => {
-            last_yield_was_unboxed = false;
-            return error.Thrown;
-        },
-        .awaiting => {
-            last_yield_was_unboxed = false;
-            return rt.bug("await in a generator");
-        },
-    }
 }
 
 /// Unboxed sync generator step (for internal iterator stepping and `yield*` delegation):
 /// returns the yielded or returned value directly without allocating `{ value, done }`.
 pub fn resumeGeneratorUnboxed(rt: *Runtime, gen: *heap.Object, mode: ResumeMode, val: Value) Error!UnboxedGenStep {
+    return resumeGeneratorImpl(rt, gen, mode, val, true);
+}
+
+fn resumeGeneratorImpl(rt: *Runtime, gen: *heap.Object, mode: ResumeMode, val: Value, comptime unboxed: bool) Error!UnboxedGenStep {
     const g = gen.kind.generator;
     switch (g.state) {
         .executing => return rt.throw(.TypeError, &.{.{ .ascii = "Generator is already running" }}),
@@ -329,41 +345,168 @@ pub fn resumeGeneratorUnboxed(rt: *Runtime, gen: *heap.Object, mode: ResumeMode,
         .@"return" => .{ .returned = val },
         .throw => rt.throwValue(val),
     };
+    if (g.extra == .lazy) {
+        return runLazyFirstStep(rt, gen, g.extra.lazy, unboxed);
+    }
     const co = g.co.?;
     const eng = co.engine orelse return rt.bug("a suspended generator without an engine");
     try rt.checkNativeStack(); // D60; the generator stays suspended on a fault
+
+    // Direct `yield*` delegation fast path: when suspended at `yield*` over another sync
+    // generator, forward `.next(val)` straight to the delegate without waking this VM.
+    if (g.delegate) |del| {
+        if (mode == .next) {
+            var root_buf = [_]Value{ Value.fromObject(gen), Value.fromObject(del) };
+            var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
+            try roots.register(rt);
+            defer roots.unregister(rt);
+
+            g.state = .executing;
+            var delegate_failed = true;
+            defer if (delegate_failed) {
+                last_yield_was_unboxed = false;
+                last_yield_delegate = null;
+                completeGenerator(rt, gen);
+            };
+            const step_res = resumeGeneratorUnboxed(rt, del, .next, val) catch |e| {
+                if (e != error.Thrown) return e;
+                // Inner generator threw: clear delegate and unwind outer VM at `yield*`.
+                g.delegate = null;
+                co.state = .running;
+                const prev_unboxed = unboxed_step_active;
+                unboxed_step_active = unboxed;
+                defer unboxed_step_active = prev_unboxed;
+                const del_fn: DelegateResumeFn = @ptrCast(@alignCast(co.vtable.delegate_resume.?));
+                const out = try finishGeneratorOutcome(rt, gen, co, try del_fn(eng, .undefined, true));
+                delegate_failed = false;
+                return out;
+            };
+            switch (step_res) {
+                .yielded, .raw_yield => {
+                    g.state = .suspended_yield;
+                    delegate_failed = false;
+                    return step_res;
+                },
+                .returned => |ret_val| {
+                    g.delegate = null;
+                    co.state = .running;
+                    const prev_unboxed = unboxed_step_active;
+                    unboxed_step_active = unboxed;
+                    defer unboxed_step_active = prev_unboxed;
+                    const del_fn: DelegateResumeFn = @ptrCast(@alignCast(co.vtable.delegate_resume.?));
+                    const out = try finishGeneratorOutcome(rt, gen, co, try del_fn(eng, ret_val, false));
+                    delegate_failed = false;
+                    return out;
+                },
+            }
+        }
+        g.delegate = null;
+    }
+
     g.state = .executing;
     co.state = .running;
     errdefer {
         last_yield_was_unboxed = false;
+        last_yield_delegate = null;
         completeGenerator(rt, gen);
     }
     const prev_unboxed = unboxed_step_active;
-    unboxed_step_active = true;
+    unboxed_step_active = unboxed;
     defer unboxed_step_active = prev_unboxed;
     const resume_fn: ResumeFn = @ptrCast(@alignCast(co.vtable.@"resume"));
-    switch (try resume_fn(eng, val, mode)) {
+    return finishGeneratorOutcome(rt, gen, co, try resume_fn(eng, val, mode));
+}
+
+fn finishGeneratorOutcome(rt: *Runtime, gen: *heap.Object, co: *Coroutine, outcome: Outcome) Error!UnboxedGenStep {
+    const g = gen.kind.generator;
+    switch (outcome) {
         .yielded => |y| {
             const was_unboxed = last_yield_was_unboxed;
+            const del = last_yield_delegate;
             last_yield_was_unboxed = false;
+            last_yield_delegate = null;
             try suspendGenerator(rt, co);
+            if (y.raw and del != null and co.vtable.delegate_resume != null) {
+                g.delegate = del;
+                rt.heap.barrierObj(&gen.obj, &del.?.obj);
+            }
             g.state = .suspended_yield;
             if (y.raw and !was_unboxed) return .{ .raw_yield = y.value };
             return .{ .yielded = y.value };
         },
         .returned => |v| {
             last_yield_was_unboxed = false;
+            last_yield_delegate = null;
             completeGenerator(rt, gen);
             return .{ .returned = v };
         },
         .threw => {
             last_yield_was_unboxed = false;
+            last_yield_delegate = null;
             return error.Thrown;
         },
         .awaiting => {
             last_yield_was_unboxed = false;
+            last_yield_delegate = null;
             return rt.bug("await in a generator");
         },
+    }
+}
+
+fn runLazyFirstStep(rt: *Runtime, gen: *heap.Object, lz_val: heap.LazyGenStart, comptime unboxed: bool) Error!UnboxedGenStep {
+    const g = gen.kind.generator;
+    try rt.checkNativeStack();
+    var root_buf: [3 + heap.LazyGenStart.max_args]Value = .{
+        Value.fromObject(gen),
+        Value.fromClosure(lz_val.closure),
+        if (lz_val.has_this) lz_val.this_val else .undefined,
+        .undefined,
+        .undefined,
+        .undefined,
+    };
+    for (lz_val.args[0..lz_val.argc], 0..) |a, i| root_buf[3 + i] = a;
+    var roots: rt_mod.ValueRoots = .{ .values = root_buf[0 .. 3 + lz_val.argc] };
+    try roots.register(rt);
+    defer roots.unregister(rt);
+
+    g.state = .executing;
+    g.extra = .none;
+    errdefer {
+        last_yield_was_unboxed = false;
+        last_yield_delegate = null;
+        completeGenerator(rt, gen);
+    }
+    const prev_unboxed = unboxed_step_active;
+    unboxed_step_active = unboxed;
+    defer unboxed_step_active = prev_unboxed;
+
+    var new_co: ?*Coroutine = null;
+    const first_step: LazyFirstStepFn = @ptrCast(@alignCast(lz_val.first_step));
+    const outcome = try first_step(rt, &lz_val, &new_co);
+    if (outcome == .yielded) {
+        const co = new_co.?;
+        g.co = co;
+        rt.heap.barrierObj(&gen.obj, &co.obj);
+        return finishGeneratorOutcome(rt, gen, co, outcome);
+    }
+    switch (outcome) {
+        .returned => |v| {
+            last_yield_was_unboxed = false;
+            last_yield_delegate = null;
+            completeGenerator(rt, gen);
+            return .{ .returned = v };
+        },
+        .threw => {
+            last_yield_was_unboxed = false;
+            last_yield_delegate = null;
+            return error.Thrown;
+        },
+        .awaiting => {
+            last_yield_was_unboxed = false;
+            last_yield_delegate = null;
+            return rt.bug("await in a generator");
+        },
+        .yielded => unreachable,
     }
 }
 
@@ -504,8 +647,9 @@ fn runAsyncGenerator(rt: *Runtime, gen: *heap.Object, mode0: ResumeMode, val0: V
                 };
                 g.state = .suspended_yield;
                 try completeStep(rt, gen, y.value, false, false);
-                if (g.state != .suspended_yield or g.queue.items.len == 0) return;
-                const next = g.queue.items[0];
+                const qitems = g.asyncQueueItems();
+                if (g.state != .suspended_yield or qitems.len == 0) return;
+                const next = qitems[0];
                 if (next.mode == .@"return") return resumeAsyncGenerator(rt, gen, next.mode, next.value);
                 g.state = .executing;
                 mode = next.mode;
@@ -538,14 +682,15 @@ fn runAsyncGenerator(rt: *Runtime, gen: *heap.Object, mode0: ResumeMode, val0: V
 /// `{ value, done }`, or rejects it with `value`.
 fn completeStep(rt: *Runtime, gen: *heap.Object, value: Value, done: bool, rejected: bool) Error!void {
     const g = gen.kind.generator;
-    if (g.queue.items.len == 0) return rt.bug("an async generator step without a request");
-    const p = g.queue.items[0].promise;
+    const q = g.asyncQueue();
+    if (q.items.len == 0) return rt.bug("an async generator step without a request");
+    const p = q.items[0].promise;
     var root_buf = [_]Value{ Value.fromObject(p), value, .undefined };
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
     if (!rejected) root_buf[2] = try builtins.iterResult(rt, value, done);
-    _ = g.queue.orderedRemove(0);
+    _ = q.orderedRemove(0);
     if (rejected) {
         try builtins.settlePromiseFromJob(rt, p, true, value);
     } else {
@@ -557,8 +702,8 @@ fn completeStep(rt: *Runtime, gen: *heap.Object, value: Value, done: bool, rejec
 /// `throw` → rejected, `return(v)` → AsyncGeneratorAwaitReturn (which drains on after it).
 fn drainQueue(rt: *Runtime, gen: *heap.Object) Error!void {
     const g = gen.kind.generator;
-    while (g.queue.items.len > 0) {
-        const head = g.queue.items[0];
+    while (g.asyncQueueItems().len > 0) {
+        const head = g.asyncQueueItems()[0];
         switch (head.mode) {
             .@"return" => return awaitReturn(rt, gen),
             .throw => try completeStep(rt, gen, head.value, true, true),
@@ -577,7 +722,7 @@ fn awaitReturn(rt: *Runtime, gen: *heap.Object) Error!void {
     var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
     try roots.register(rt);
     defer roots.unregister(rt);
-    root_buf[1] = builtins.resolveToPromise(rt, g.queue.items[0].value) catch |e| {
+    root_buf[1] = builtins.resolveToPromise(rt, g.asyncQueueItems()[0].value) catch |e| {
         if (e != error.Thrown) return e;
         root_buf[1] = try rt.catchValue();
         g.state = .completed;
@@ -615,6 +760,8 @@ fn faultAsyncGenerator(rt: *Runtime, gen: *heap.Object) void {
 fn completeGenerator(rt: *Runtime, gen: *heap.Object) void {
     const g = gen.kind.generator;
     g.state = .completed;
+    g.delegate = null;
+    if (g.extra == .lazy) g.extra = .none;
     if (g.co) |co| {
         co.state = .done;
         destroyEngine(rt, co);

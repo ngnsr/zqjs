@@ -155,6 +155,50 @@ pub fn mapConstruct(rt: *Runtime, args: []const Value) Error!Value {
     return Value.fromObject(m);
 }
 
+const NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000;
+const NUMBER_TAG_MIX: u64 = @as(u64, @backingInt(Value.Tag.number)) *% 0x9e37_79b9_7f4a_7c15;
+
+inline fn canonNumberBits(v: Value) u64 {
+    return if (v.bits == NEG_ZERO_BITS) 0 else v.bits;
+}
+
+inline fn hashNumberBits(canon_bits: u64) u64 {
+    var x = canon_bits ^ NUMBER_TAG_MIX;
+    x = (x ^ (x >> 30)) *% 0xbf58_476d_1ce4_e5b9;
+    x = (x ^ (x >> 27)) *% 0x94d0_49bb_1331_11eb;
+    return x ^ (x >> 31);
+}
+
+/// Fast lookup context for canonicalized number keys (matches `heap.OrderedTable`'s `hashValue`
+/// and `sameValueZero`: `Value.fromNumber` canonicalizes NaN to a single bit pattern and
+/// `OrderedTable.set` canonicalizes `-0` to `+0`, so bit equality is exact).
+const NumberLookupContext = struct {
+    entries: []const heap_mod.OrderedTable.Entry,
+
+    pub inline fn hash(_: @This(), canon_bits: u64) u64 {
+        return hashNumberBits(canon_bits);
+    }
+
+    pub inline fn eql(ctx: @This(), canon_bits: u64, idx: usize) bool {
+        return ctx.entries[idx].key.bits == canon_bits;
+    }
+};
+
+inline fn tableGet(t: *const heap_mod.OrderedTable, key: Value) ?Value {
+    if (key.isNumber()) {
+        const idx = t.index.getKeyAdapted(canonNumberBits(key), NumberLookupContext{ .entries = t.entries.items }) orelse return null;
+        return t.entries.items[idx].value;
+    }
+    return t.get(key);
+}
+
+inline fn tableHas(t: *const heap_mod.OrderedTable, key: Value) bool {
+    if (key.isNumber()) {
+        return t.index.containsAdapted(canonNumberBits(key), NumberLookupContext{ .entries = t.entries.items });
+    }
+    return t.has(key);
+}
+
 fn thisMap(rt: *Runtime, this: Value, name: []const u8) Error!*Object {
     if (this.isObject() and this.asObject().kind == .map) return this.asObject();
     return rt.throw(.TypeError, &.{ .{ .ascii = "Method Map.prototype." }, .{ .ascii = name }, .{ .ascii = " called on incompatible receiver" } });
@@ -162,12 +206,31 @@ fn thisMap(rt: *Runtime, this: Value, name: []const u8) Error!*Object {
 
 fn mapGet(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const m = try thisMap(rt, this, "get");
-    return heap_mod.Heap.mapGet(m, common.arg(args, 0)) orelse .undefined;
+    return tableGet(&m.kind.map, common.arg(args, 0)) orelse .undefined;
 }
 
 fn mapSet(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const m = try thisMap(rt, this, "set");
-    try rt.heap.mapSet(m, common.arg(args, 0), common.arg(args, 1));
+    const k_in = common.arg(args, 0);
+    const v = common.arg(args, 1);
+    const t = &m.kind.map;
+    if (k_in.isNumber() and t.entries.items.len < t.entries.capacity and t.index.available > 0) {
+        const canon_bits = canonNumberBits(k_in);
+        const gop = t.index.getOrPutAssumeCapacityAdapted(canon_bits, NumberLookupContext{ .entries = t.entries.items });
+        if (gop.found_existing) {
+            const idx = gop.key_ptr.*;
+            rt.heap.barrier(&m.obj, t.entries.items[idx].value, v);
+            t.entries.items[idx].value = v;
+        } else {
+            const idx = t.entries.items.len;
+            t.entries.appendAssumeCapacity(.{ .key = .{ .bits = canon_bits }, .value = v, .alive = true });
+            gop.key_ptr.* = idx;
+            t.live_count += 1;
+            rt.heap.barrier(&m.obj, null, v);
+        }
+        return this;
+    }
+    try rt.heap.mapSet(m, k_in, v);
     return this;
 }
 
@@ -201,7 +264,7 @@ fn mapGetOrInsertComputed(rt: *Runtime, this: Value, args: []const Value) Error!
 
 fn mapHas(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const m = try thisMap(rt, this, "has");
-    return Value.fromBool(heap_mod.Heap.mapHas(m, common.arg(args, 0)));
+    return Value.fromBool(tableHas(&m.kind.map, common.arg(args, 0)));
 }
 
 fn mapDelete(rt: *Runtime, this: Value, args: []const Value) Error!Value {
@@ -371,13 +434,26 @@ fn thisSet(rt: *Runtime, this: Value, name: []const u8) Error!*Object {
 
 fn setAdd(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const s = try thisSet(rt, this, "add");
-    try rt.heap.setAdd(s, common.arg(args, 0));
+    const k_in = common.arg(args, 0);
+    const t = &s.kind.set;
+    if (k_in.isNumber() and t.entries.items.len < t.entries.capacity and t.index.available > 0) {
+        const canon_bits = canonNumberBits(k_in);
+        const gop = t.index.getOrPutAssumeCapacityAdapted(canon_bits, NumberLookupContext{ .entries = t.entries.items });
+        if (!gop.found_existing) {
+            const idx = t.entries.items.len;
+            t.entries.appendAssumeCapacity(.{ .key = .{ .bits = canon_bits }, .value = .undefined, .alive = true });
+            gop.key_ptr.* = idx;
+            t.live_count += 1;
+        }
+        return this;
+    }
+    try rt.heap.setAdd(s, k_in);
     return this;
 }
 
 fn setHas(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const s = try thisSet(rt, this, "has");
-    return Value.fromBool(heap_mod.Heap.setHas(s, common.arg(args, 0)));
+    return Value.fromBool(tableHas(&s.kind.set, common.arg(args, 0)));
 }
 
 fn setDelete(rt: *Runtime, this: Value, args: []const Value) Error!Value {

@@ -13,6 +13,7 @@ const object = @import("object.zig");
 const builtins = @import("builtins.zig");
 const common = @import("builtins/common.zig");
 const obj_builtins = @import("builtins/object.zig");
+const bytecode = @import("../bytecode/bytecode.zig");
 
 pub const parse_native: Native = .{ .name = "parse", .length = 2, .call = jsonParse };
 pub const stringify_native: Native = .{ .name = "stringify", .length = 3, .call = jsonStringify };
@@ -122,6 +123,33 @@ const ParseSnapshot = struct {
     }
 };
 
+/// Returns true if `reviver` could observe its 3rd argument (`context`, ES2026
+/// `json-parse-with-source`). Pure 0/1/2-arg VM closures without `arguments` or
+/// rest parameters cannot observe `context`, so we can skip building `ParseSnapshot`
+/// and allocating `{ source }` context objects on every property.
+fn reviverUsesContext(reviver: Value) bool {
+    if (!reviver.isClosure()) return true;
+    const cl = reviver.asClosure();
+    if (cl.impl != .vm) return true;
+    const proto: *const bytecode.Proto = @ptrCast(@alignCast(cl.impl.vm.proto));
+    if (proto.param_count > 2) return true;
+    const code = proto.code;
+    var pc: usize = 0;
+    while (pc < code.len) {
+        const op: bytecode.Op = @fromBackingInt(@intCast(code[pc]));
+        switch (op) {
+            .make_arguments, .rest_array, .super_call_forward => return true,
+            .get_arg => {
+                const idx = bytecode.readU32(code, pc + 1);
+                if (idx >= 2) return true;
+            },
+            else => {},
+        }
+        pc += op.size();
+    }
+    return false;
+}
+
 fn jsonParse(rt: *Runtime, _: Value, args: []const Value) Error!Value {
     const text = if (args.len > 0) args[0] else Value.undefined;
     const text_val = try ops.toStringValue(rt, text);
@@ -138,12 +166,16 @@ fn jsonParse(rt: *Runtime, _: Value, args: []const Value) Error!Value {
         return parse(rt, units);
     }
 
+    const uses_ctx = reviverUsesContext(reviver);
     var snap: ParseSnapshot = .{ .units = units, .text_val = text_val };
-    defer snap.deinit(rt.gpa);
-    try rt.addRoots(.{ .ctx = &snap, .mark = ParseSnapshot.mark });
-    defer rt.removeRoots(&snap);
+    defer if (uses_ctx) snap.deinit(rt.gpa);
+    if (uses_ctx) try rt.addRoots(.{ .ctx = &snap, .mark = ParseSnapshot.mark });
+    defer if (uses_ctx) rt.removeRoots(&snap);
 
-    const parsed = try parseWithSnapshot(rt, units, &snap);
+    const parsed: ParseResult = if (uses_ctx)
+        try parseWithSnapshot(rt, units, &snap)
+    else
+        .{ .val = try parse(rt, units) };
     const r = try builtins.realm(rt);
     const root = try rt.heap.newObject(r.object_prototype);
     const empty_str = try rt.heap.internAscii("");
@@ -153,7 +185,26 @@ fn jsonParse(rt: *Runtime, _: Value, args: []const Value) Error!Value {
     defer roots.unregister(rt);
 
     try object.define(rt, root, object.namedAtom(empty_str), parsed.val);
-    return internalizeJSONProperty(rt, root, object.namedAtom(empty_str), Value.fromString(empty_str), reviver, &snap, parsed.node, 0);
+    var internalizer: Internalizer = .{
+        .rt = rt,
+        .realm = r,
+        .reviver = reviver,
+        .snap = if (uses_ctx) &snap else null,
+        .length_atom = empty_str,
+        .source_atom = null,
+    };
+    try rt.addRoots(.{ .ctx = &internalizer, .mark = Internalizer.mark });
+    defer rt.removeRoots(&internalizer);
+    internalizer.length_atom = try rt.heap.internAscii("length");
+    if (uses_ctx) internalizer.source_atom = try rt.heap.internAscii("source");
+
+    return internalizer.internalize(
+        root,
+        object.namedAtom(empty_str),
+        Value.fromString(empty_str),
+        if (uses_ctx) parsed.node else null,
+        0,
+    );
 }
 
 const KeySliceRoot = struct {
@@ -199,113 +250,257 @@ fn createDataProperty(rt: *Runtime, target: Value, k: object.Key, v: Value) Erro
     }, false);
 }
 
-fn internalizeJSONProperty(
-    rt: *Runtime,
-    holder: *Object,
-    key: object.Key,
-    name_val: Value,
-    reviver: Value,
-    snap: *const ParseSnapshot,
-    node_id: ?u32,
-    depth: u16,
-) Error!Value {
-    if (depth >= rt.limits.max_nesting_depth) return rt.limit(.nesting_depth);
-    const val = try object.get(rt, Value.fromObject(holder), key);
-    var root_buf = [_]Value{ Value.fromObject(holder), name_val, reviver, val, .undefined, .undefined };
-    var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
-    try roots.register(rt);
-    defer roots.unregister(rt);
-
-    const matched_node: ?ParseNode = if (node_id) |nid| blk: {
-        const n = snap.nodes.items[nid];
-        break :blk if (common.sameValue(val, n.val)) n else null;
-    } else null;
-
-    if (val.isObject()) {
-        const val_obj = val.asObject();
-        if (try isArrayVal(rt, val)) {
-            const len_val = try object.get(rt, val, try object.named(rt, "length"));
-            const len_f = try common.toLength(rt, len_val);
-            const len: u64 = @intFromFloat(len_f);
-            var i: u64 = 0;
-            while (i < len) : (i += 1) {
-                var idx_buf: [24]u8 = undefined;
-                const idx_str = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
-                const prop_str = try rt.heap.ascii(idx_str);
-                const prop_val: Value = Value.fromString(prop_str);
-                root_buf[4] = prop_val;
-                const elem_key: object.Key = if (i <= std.math.maxInt(u32) - 1)
-                    .{ .index = @intCast(i) }
-                else
-                    .{ .atom = try rt.heap.internAscii(idx_str) };
-                const child_nid: ?u32 = if (matched_node) |mn| switch (mn.kind) {
-                    .array => |a| if (i < a.len) snap.elements.items[a.start + @as(usize, @intCast(i))] else null,
-                    else => null,
-                } else null;
-                const new_elem = try internalizeJSONProperty(rt, val_obj, elem_key, prop_val, reviver, snap, child_nid, depth + 1);
-                root_buf[5] = new_elem;
-                if (new_elem.isUndefined()) {
-                    _ = try object.delete(rt, val, elem_key);
-                } else {
-                    try createDataProperty(rt, val, elem_key, new_elem);
-                }
-                root_buf[4] = .undefined;
-                root_buf[5] = .undefined;
-            }
-        } else {
-            const keys = try object.ownKeys(rt, val_obj);
-            defer rt.gpa.free(keys);
-            var key_root: KeySliceRoot = .{ .keys = keys };
-            try rt.addRoots(.{ .ctx = &key_root, .mark = KeySliceRoot.mark });
-            defer rt.removeRoots(&key_root);
-
-            for (keys) |k| {
-                if (k == .symbol) continue;
-                const prop_str = switch (k) {
-                    .atom => |a| a,
-                    .index => |i| blk: {
-                        var idx_buf: [20]u8 = undefined;
-                        const idx_str = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
-                        break :blk try rt.heap.ascii(idx_str);
-                    },
-                    .symbol => unreachable,
-                };
-                const prop_val: Value = Value.fromString(prop_str);
-                root_buf[4] = prop_val;
-                const child_nid: ?u32 = if (matched_node) |mn| switch (mn.kind) {
-                    .object => |map_idx| snap.objects.items[map_idx].get(k),
-                    else => null,
-                } else null;
-                const new_elem = try internalizeJSONProperty(rt, val_obj, k, prop_val, reviver, snap, child_nid, depth + 1);
-                root_buf[5] = new_elem;
-                if (new_elem.isUndefined()) {
-                    _ = try object.delete(rt, val, k);
-                } else {
-                    try createDataProperty(rt, val, k, new_elem);
-                }
-                root_buf[4] = .undefined;
-                root_buf[5] = .undefined;
-            }
-        }
+fn formatU64(buf: *[24]u8, n_in: u64) []const u8 {
+    if (n_in < 10) {
+        buf[0] = @intCast('0' + n_in);
+        return buf[0..1];
     }
-
-    const r = try builtins.realm(rt);
-    const context = try rt.heap.newObject(r.object_prototype);
-    root_buf[4] = Value.fromObject(context);
-    if (!val.isObjectLike()) {
-        if (matched_node) |mn| {
-            if (mn.kind == .primitive) {
-                const span = mn.kind.primitive;
-                const src_str = try rt.heap.newString(&.{.{ .utf16 = snap.units[span.start..span.end] }});
-                root_buf[5] = Value.fromString(src_str);
-                const src_key = try rt.heap.internAscii("source");
-                try object.define(rt, context, object.namedAtom(src_key), root_buf[5]);
-            }
-        }
+    var n = n_in;
+    var i: usize = buf.len;
+    while (n > 0) {
+        i -= 1;
+        buf[i] = @intCast('0' + (n % 10));
+        n /= 10;
     }
-
-    return rt.callCallable(reviver, Value.fromObject(holder), &.{ name_val, val, root_buf[4] });
+    return buf[i..];
 }
+
+const Internalizer = struct {
+    rt: *Runtime,
+    realm: *const builtins.Realm,
+    reviver: Value,
+    snap: ?*const ParseSnapshot,
+    length_atom: *heap_mod.String,
+    source_atom: ?*heap_mod.String,
+    small_idx: [64]?*heap_mod.String = @splat(null),
+
+    fn mark(ctx: *anyopaque, h: *heap_mod.Heap) void {
+        const self: *Internalizer = @ptrCast(@alignCast(ctx));
+        h.markValue(self.reviver);
+        h.markObj(&self.length_atom.obj);
+        if (self.source_atom) |sa| h.markObj(&sa.obj);
+        for (self.small_idx) |maybe_s| {
+            if (maybe_s) |s| h.markObj(&s.obj);
+        }
+    }
+
+    fn indexString(self: *Internalizer, i: u64) Error!*heap_mod.String {
+        if (i < self.small_idx.len) {
+            const idx: usize = @intCast(i);
+            if (self.small_idx[idx]) |s| return s;
+            var buf: [24]u8 = undefined;
+            const s = try self.rt.heap.ascii(formatU64(&buf, i));
+            self.small_idx[idx] = s;
+            return s;
+        }
+        var buf: [24]u8 = undefined;
+        return self.rt.heap.ascii(formatU64(&buf, i));
+    }
+
+    inline fn getProp(self: *Internalizer, holder: *Object, key: object.Key) Error!Value {
+        if (holder.kind == .array and !holder.has_index_overrides and key == .index) {
+            const idx = key.index;
+            if (idx < holder.kind.array.items.len) {
+                const raw = holder.kind.array.items[idx];
+                if (!raw.isHole()) return raw;
+            }
+        } else if (holder.kind == .ordinary and holder.props == .shaped and key == .atom) {
+            if (holder.props.shaped.shape) |leaf| {
+                if (leaf.find(heap_mod.PropKey.fromAtom(key.atom))) |s| {
+                    return holder.props.getShapedSlot(s.slot);
+                }
+            }
+        }
+        return object.get(self.rt, Value.fromObject(holder), key);
+    }
+
+    inline fn updateDataProperty(self: *Internalizer, target_obj: *Object, target: Value, k: object.Key, v: Value) Error!void {
+        if (target_obj.kind == .array and target_obj.extensible and !target_obj.has_index_overrides and k == .index) {
+            const idx = k.index;
+            if (idx < target_obj.kind.array.items.len) {
+                const existing = target_obj.kind.array.items[idx];
+                if (!existing.isHole()) {
+                    if (v.bits != existing.bits) self.rt.heap.storeElement(target_obj, idx, v);
+                    return;
+                }
+            }
+        } else if (target_obj.kind == .ordinary and target_obj.props == .shaped and k == .atom) {
+            if (target_obj.props.shaped.shape) |leaf| {
+                const pk = heap_mod.PropKey.fromAtom(k.atom);
+                if (leaf.find(pk)) |s| {
+                    if (s.attrs.writable and s.attrs.enumerable and s.attrs.configurable) {
+                        const existing = target_obj.props.getShapedSlot(s.slot);
+                        if (v.bits != existing.bits) try self.rt.heap.storePropKey(target_obj, pk, v);
+                        return;
+                    }
+                }
+            }
+        }
+        try createDataProperty(self.rt, target, k, v);
+    }
+
+    fn internalize(
+        self: *Internalizer,
+        holder: *Object,
+        key: object.Key,
+        name_val: Value,
+        node_id: ?u32,
+        depth: u16,
+    ) Error!Value {
+        const rt = self.rt;
+        if (depth >= rt.limits.max_nesting_depth) return rt.limit(.nesting_depth);
+        const val = try self.getProp(holder, key);
+        var root_buf = [_]Value{ Value.fromObject(holder), name_val, val, .undefined, .undefined };
+        var roots: rt_mod.ValueRoots = .{ .values = &root_buf };
+        try roots.register(rt);
+        defer roots.unregister(rt);
+
+        const matched_node: ?ParseNode = if (self.snap) |sn| (if (node_id) |nid| blk: {
+            const n = sn.nodes.items[nid];
+            break :blk if (common.sameValue(val, n.val)) n else null;
+        } else null) else null;
+
+        if (val.isObject()) {
+            const val_obj = val.asObject();
+            if (try isArrayVal(rt, val)) {
+                const len: u64 = if (val_obj.kind == .array)
+                    val_obj.kind.array.items.len
+                else blk: {
+                    const len_val = try object.get(rt, val, object.namedAtom(self.length_atom));
+                    const len_f = try common.toLength(rt, len_val);
+                    break :blk @intFromFloat(len_f);
+                };
+                var i: u64 = 0;
+                while (i < len) : (i += 1) {
+                    const prop_str = try self.indexString(i);
+                    const prop_val: Value = Value.fromString(prop_str);
+                    root_buf[3] = prop_val;
+                    const elem_key: object.Key = if (i <= std.math.maxInt(u32) - 1)
+                        .{ .index = @intCast(i) }
+                    else blk: {
+                        var idx_buf: [24]u8 = undefined;
+                        break :blk .{ .atom = try rt.heap.internAscii(formatU64(&idx_buf, i)) };
+                    };
+                    const child_nid: ?u32 = if (self.snap) |sn| (if (matched_node) |mn| switch (mn.kind) {
+                        .array => |a| if (i < a.len) sn.elements.items[a.start + @as(usize, @intCast(i))] else null,
+                        else => null,
+                    } else null) else null;
+                    const new_elem = try self.internalize(val_obj, elem_key, prop_val, child_nid, depth + 1);
+                    root_buf[4] = new_elem;
+                    if (new_elem.isUndefined()) {
+                        _ = try object.delete(rt, val, elem_key);
+                    } else {
+                        try self.updateDataProperty(val_obj, val, elem_key, new_elem);
+                    }
+                    root_buf[3] = .undefined;
+                    root_buf[4] = .undefined;
+                }
+            } else if (val_obj.kind == .ordinary and val_obj.props == .shaped) {
+                if (val_obj.props.shaped.shape) |leaf| {
+                    var shape_buf: [heap_mod.MAX_SHAPE_PROPS]*const heap_mod.Shape = undefined;
+                    const ordered = leaf.collectOrdered(&shape_buf);
+                    var has_index = false;
+                    var key_vals: [heap_mod.MAX_SHAPE_PROPS]Value = undefined;
+                    var n_keys: usize = 0;
+                    for (ordered) |s| {
+                        if (!s.attrs.enumerable or s.key.isSymbol()) continue;
+                        const a = s.key.asAtom();
+                        if (a.atom.?.index != null) {
+                            has_index = true;
+                            break;
+                        }
+                        key_vals[n_keys] = Value.fromString(a);
+                        n_keys += 1;
+                    }
+                    if (!has_index) {
+                        if (n_keys > 0) {
+                            var key_roots: rt_mod.ValueRoots = .{ .values = key_vals[0..n_keys] };
+                            try key_roots.register(rt);
+                            defer key_roots.unregister(rt);
+                            for (key_vals[0..n_keys]) |prop_val| {
+                                const k: object.Key = .{ .atom = @constCast(prop_val.asString()) };
+                                const child_nid: ?u32 = if (self.snap) |sn| (if (matched_node) |mn| switch (mn.kind) {
+                                    .object => |map_idx| sn.objects.items[map_idx].get(k),
+                                    else => null,
+                                } else null) else null;
+                                const new_elem = try self.internalize(val_obj, k, prop_val, child_nid, depth + 1);
+                                root_buf[4] = new_elem;
+                                if (new_elem.isUndefined()) {
+                                    _ = try object.delete(rt, val, k);
+                                } else {
+                                    try self.updateDataProperty(val_obj, val, k, new_elem);
+                                }
+                                root_buf[4] = .undefined;
+                            }
+                        }
+                    } else {
+                        try self.internalizeObjectSlow(val_obj, val, matched_node, depth, &root_buf);
+                    }
+                }
+            } else {
+                try self.internalizeObjectSlow(val_obj, val, matched_node, depth, &root_buf);
+            }
+        }
+
+        if (self.snap) |sn| {
+            const context = try rt.heap.newObject(self.realm.object_prototype);
+            root_buf[3] = Value.fromObject(context);
+            if (!val.isObjectLike()) {
+                if (matched_node) |mn| {
+                    if (mn.kind == .primitive) {
+                        const span = mn.kind.primitive;
+                        const src_str = try rt.heap.newString(&.{.{ .utf16 = sn.units[span.start..span.end] }});
+                        root_buf[4] = Value.fromString(src_str);
+                        try object.define(rt, context, object.namedAtom(self.source_atom.?), root_buf[4]);
+                    }
+                }
+            }
+            return rt.callCallable(self.reviver, Value.fromObject(holder), &.{ name_val, val, root_buf[3] });
+        }
+
+        return rt.callCallable(self.reviver, Value.fromObject(holder), &.{ name_val, val });
+    }
+
+    fn internalizeObjectSlow(
+        self: *Internalizer,
+        val_obj: *Object,
+        val: Value,
+        matched_node: ?ParseNode,
+        depth: u16,
+        root_buf: *[5]Value,
+    ) Error!void {
+        const rt = self.rt;
+        const keys = try object.ownKeys(rt, val_obj);
+        defer rt.gpa.free(keys);
+        var key_root: KeySliceRoot = .{ .keys = keys };
+        try rt.addRoots(.{ .ctx = &key_root, .mark = KeySliceRoot.mark });
+        defer rt.removeRoots(&key_root);
+
+        for (keys) |k| {
+            if (k == .symbol) continue;
+            const prop_str = switch (k) {
+                .atom => |a| a,
+                .index => |i| try self.indexString(i),
+                .symbol => unreachable,
+            };
+            const prop_val: Value = Value.fromString(prop_str);
+            root_buf[3] = prop_val;
+            const child_nid: ?u32 = if (self.snap) |sn| (if (matched_node) |mn| switch (mn.kind) {
+                .object => |map_idx| sn.objects.items[map_idx].get(k),
+                else => null,
+            } else null) else null;
+            const new_elem = try self.internalize(val_obj, k, prop_val, child_nid, depth + 1);
+            root_buf[4] = new_elem;
+            if (new_elem.isUndefined()) {
+                _ = try object.delete(rt, val, k);
+            } else {
+                try self.updateDataProperty(val_obj, val, k, new_elem);
+            }
+            root_buf[3] = .undefined;
+            root_buf[4] = .undefined;
+        }
+    }
+};
 
 const ParseResult = struct {
     val: Value,
@@ -576,7 +771,42 @@ const Parser = struct {
 
     fn parseStringUnits(p: *Parser) Error![]const u16 {
         p.pos += 1; // opening '"'
+        const start = p.pos;
+        const units = p.units;
+
+        // Fast zero-copy scan using 8-lane SIMD for strings without escapes.
+        const V = @Vector(8, u16);
+        const v_ctrl: V = @splat(0x20);
+        const v_quote: V = @splat('"');
+        const v_slash: V = @splat('\\');
+        var i = start;
+        while (i + 8 <= units.len) : (i += 8) {
+            const chunk: V = units[i..][0..8].*;
+            const b1: @Vector(8, u1) = @bitCast(chunk < v_ctrl);
+            const b2: @Vector(8, u1) = @bitCast(chunk == v_quote);
+            const b3: @Vector(8, u1) = @bitCast(chunk == v_slash);
+            if (@reduce(.Or, b1 | b2 | b3) != 0) break;
+        }
+        while (i < units.len) : (i += 1) {
+            const u = units[i];
+            if (u == '"') {
+                const len = i - start;
+                if (len > p.rt.limits.max_string_length) return p.rt.limit(.string_length);
+                p.pos = i + 1;
+                return units[start..i];
+            }
+            if (u < 0x20) return p.syntaxError("Unescaped control character in JSON string");
+            if (u == '\\') break;
+        }
+        if (i >= units.len) return p.syntaxError("Unterminated string in JSON");
+
+        // Slow path: string contains at least one backslash escape.
         p.str_buf.clearRetainingCapacity();
+        if (i > start) {
+            if (i - start > p.rt.limits.max_string_length) return p.rt.limit(.string_length);
+            try p.str_buf.appendSlice(p.rt.gpa, units[start..i]);
+        }
+        p.pos = i;
 
         while (p.pos < p.units.len) {
             const u = p.units[p.pos];
@@ -637,6 +867,44 @@ const Parser = struct {
 
     fn parseNumber(p: *Parser) Error!Value {
         const start = p.pos;
+        const units = p.units;
+        var pos = start;
+        var neg = false;
+        if (units[pos] == '-') {
+            neg = true;
+            pos += 1;
+            if (pos >= units.len) return p.syntaxError("Invalid number in JSON");
+        }
+        var acc: u64 = 0;
+        var digits: usize = 0;
+        if (units[pos] == '0') {
+            pos += 1;
+            digits = 1;
+            if (pos < units.len and isDigit(units[pos])) {
+                return p.syntaxError("Unexpected number in JSON");
+            }
+        } else if (units[pos] >= '1' and units[pos] <= '9') {
+            while (pos < units.len and isDigit(units[pos])) : (pos += 1) {
+                digits += 1;
+                if (digits <= 15) {
+                    acc = acc * 10 + (units[pos] - '0');
+                }
+            }
+        } else {
+            return p.syntaxError("Invalid number in JSON");
+        }
+
+        // Fast path for exact integers (<= 15 digits, no fraction or exponent).
+        if (digits <= 15 and (pos >= units.len or (units[pos] != '.' and units[pos] != 'e' and units[pos] != 'E'))) {
+            p.pos = pos;
+            if (neg) {
+                return if (acc == 0) Value.fromNumber(-0.0) else Value.fromNumber(-@as(f64, @floatFromInt(acc)));
+            }
+            return Value.fromNumber(@as(f64, @floatFromInt(acc)));
+        }
+
+        // Slow path: floating point, exponent, or >15 digits.
+        p.pos = start;
         try p.scanNumber();
 
         const slice = p.units[start..p.pos];
@@ -788,6 +1056,7 @@ fn stringifyWithOptions(
     };
     defer s.out.deinit(rt.gpa);
     defer s.stack.deinit(rt.gpa);
+    try s.out.ensureTotalCapacity(rt.gpa, 256);
 
     try rt.addRoots(.{ .ctx = &s, .mark = Stringifier.mark });
     defer rt.removeRoots(&s);
@@ -914,6 +1183,21 @@ const Stringifier = struct {
             .number => |n| {
                 if (std.math.isNan(n) or std.math.isInf(n)) {
                     try s.writeAscii("null");
+                } else if (n >= -2147483648.0 and n <= 2147483647.0) {
+                    const iv: i32 = @intFromFloat(n);
+                    if (@as(f64, @floatFromInt(iv)) == n) {
+                        var ibuf: [24]u8 = undefined;
+                        if (iv < 0) {
+                            try s.writeUnit('-');
+                            const abs_u: u64 = @intCast(-@as(i64, iv));
+                            try s.writeAscii(formatU64(&ibuf, abs_u));
+                        } else {
+                            try s.writeAscii(formatU64(&ibuf, @intCast(iv)));
+                        }
+                    } else {
+                        var buf: ops.NumberBuf = undefined;
+                        try s.writeAscii(ops.formatNumber(&buf, n));
+                    }
                 } else {
                     var buf: ops.NumberBuf = undefined;
                     try s.writeAscii(ops.formatNumber(&buf, n));
@@ -973,12 +1257,15 @@ const Stringifier = struct {
             if (s.gap.len > 0) try s.writeIndent(step_indent);
             const raw: Value = if (i < arr.kind.array.items.len) arr.kind.array.items[i] else .undefined;
             const elem: Value = if (raw.isHole()) try object.get(s.rt, Value.fromObject(arr), .{ .index = @intCast(i) }) else raw;
-            roots_buf[2] = elem;
-            var buf: [20]u8 = undefined;
-            const idx_str = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable;
-            const key_val: Value = Value.fromString(try s.rt.heap.ascii(idx_str));
-            roots_buf[1] = key_val;
+            const key_val: Value = if (s.replacer_fn != null or elem.isObjectLike() or elem.isBigInt()) blk: {
+                roots_buf[2] = elem;
+                var buf: [24]u8 = undefined;
+                const kv: Value = Value.fromString(try s.rt.heap.ascii(formatU64(&buf, i)));
+                roots_buf[1] = kv;
+                break :blk kv;
+            } else .undefined;
             if (!try s.writeValue(Value.fromObject(arr), elem, key_val)) try s.writeAscii("null");
+            roots_buf[1] = .undefined;
             roots_buf[2] = .undefined;
         }
         if (s.gap.len > 0) try s.writeIndent(step_indent - 1);
@@ -1051,79 +1338,200 @@ const Stringifier = struct {
                     s.out.items.len = mark_pos;
                 }
             }
-        } else {
-            const keys = try object.ownKeys(s.rt, obj);
-            defer s.rt.gpa.free(keys);
-            var key_node = KeyNode{ .keys = keys, .prev = s.key_nodes };
-            s.key_nodes = &key_node;
-            defer s.key_nodes = key_node.prev;
-
-            for (keys) |k| {
-                if (k == .symbol) continue;
-                const key_val: Value = switch (k) {
-                    .atom => |a| Value.fromString(a),
-                    .index => |i| blk: {
-                        var buf: [10]u8 = undefined;
-                        const idx_str = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable;
-                        break :blk Value.fromString(try s.rt.heap.ascii(idx_str));
-                    },
-                    .symbol => unreachable,
-                };
-                roots_buf[1] = key_val;
-                const val = try object.get(s.rt, Value.fromObject(obj), k);
-                // Save position so if property value is omitted (undefined/function), no key/comma is left.
-                const mark_pos = s.out.items.len;
-                if (wrote) try s.writeUnit(',');
-                if (s.gap.len > 0) try s.writeIndent(step_indent);
-                switch (k) {
-                    .atom => |a| try s.writeString(a.units),
-                    .index => |i| {
-                        var buf: [10]u8 = undefined;
-                        const idx_str = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable;
-                        try s.writeUnit('"');
-                        try s.writeAscii(idx_str);
-                        try s.writeUnit('"');
-                    },
-                    .symbol => unreachable,
+        } else if (obj.kind == .ordinary and obj.props == .shaped) {
+            if (obj.props.shaped.shape) |leaf| {
+                var shape_buf: [heap_mod.MAX_SHAPE_PROPS]*const heap_mod.Shape = undefined;
+                const ordered = leaf.collectOrdered(&shape_buf);
+                var has_index = false;
+                var key_vals: [heap_mod.MAX_SHAPE_PROPS]Value = undefined;
+                var slots: [heap_mod.MAX_SHAPE_PROPS]u16 = undefined;
+                var n_keys: usize = 0;
+                for (ordered) |sh| {
+                    if (!sh.attrs.enumerable or sh.key.isSymbol()) continue;
+                    const a = sh.key.asAtom();
+                    if (a.atom.?.index != null) {
+                        has_index = true;
+                        break;
+                    }
+                    key_vals[n_keys] = Value.fromString(a);
+                    slots[n_keys] = sh.slot;
+                    n_keys += 1;
                 }
-                try s.writeUnit(':');
-                if (s.gap.len > 0) try s.writeUnit(' ');
-                if (try s.writeValue(Value.fromObject(obj), val, key_val)) {
-                    wrote = true;
+                if (!has_index) {
+                    if (n_keys > 0) {
+                        var key_roots: rt_mod.ValueRoots = .{ .values = key_vals[0..n_keys] };
+                        try key_roots.register(s.rt);
+                        defer key_roots.unregister(s.rt);
+                        for (key_vals[0..n_keys], slots[0..n_keys]) |key_val, slot| {
+                            const atom = @constCast(key_val.asString());
+                            const val: Value = if (obj.props == .shaped and obj.props.shaped.shape == leaf)
+                                obj.props.getShapedSlot(slot)
+                            else
+                                try object.get(s.rt, Value.fromObject(obj), .{ .atom = atom });
+                            if (s.replacer_fn == null) {
+                                switch (val.unpack()) {
+                                    .undefined, .native, .closure, .symbol => continue,
+                                    else => {},
+                                }
+                            }
+                            const mark_pos = s.out.items.len;
+                            if (wrote) try s.writeUnit(',');
+                            if (s.gap.len > 0) try s.writeIndent(step_indent);
+                            try s.writeString(atom.units);
+                            try s.writeUnit(':');
+                            if (s.gap.len > 0) try s.writeUnit(' ');
+                            if (try s.writeValue(Value.fromObject(obj), val, key_val)) {
+                                wrote = true;
+                            } else {
+                                s.out.items.len = mark_pos;
+                            }
+                        }
+                    }
                 } else {
-                    s.out.items.len = mark_pos;
+                    try s.writeObjectSlow(obj, step_indent, &wrote, &roots_buf);
                 }
             }
+        } else {
+            try s.writeObjectSlow(obj, step_indent, &wrote, &roots_buf);
         }
         if (wrote and s.gap.len > 0) try s.writeIndent(step_indent - 1);
         try s.writeUnit('}');
     }
 
+    fn writeObjectSlow(s: *Stringifier, obj: *Object, step_indent: usize, wrote: *bool, roots_buf: *[2]Value) Error!void {
+        const keys = try object.ownKeys(s.rt, obj);
+        defer s.rt.gpa.free(keys);
+        var key_node = KeyNode{ .keys = keys, .prev = s.key_nodes };
+        s.key_nodes = &key_node;
+        defer s.key_nodes = key_node.prev;
+
+        for (keys) |k| {
+            if (k == .symbol) continue;
+            const key_val: Value = switch (k) {
+                .atom => |a| Value.fromString(a),
+                .index => |i| blk: {
+                    var buf: [24]u8 = undefined;
+                    break :blk Value.fromString(try s.rt.heap.ascii(formatU64(&buf, i)));
+                },
+                .symbol => unreachable,
+            };
+            roots_buf[1] = key_val;
+            const val = try object.get(s.rt, Value.fromObject(obj), k);
+            // Save position so if property value is omitted (undefined/function), no key/comma is left.
+            const mark_pos = s.out.items.len;
+            if (wrote.*) try s.writeUnit(',');
+            if (s.gap.len > 0) try s.writeIndent(step_indent);
+            switch (k) {
+                .atom => |a| try s.writeString(a.units),
+                .index => |i| {
+                    var buf: [24]u8 = undefined;
+                    try s.writeUnit('"');
+                    try s.writeAscii(formatU64(&buf, i));
+                    try s.writeUnit('"');
+                },
+                .symbol => unreachable,
+            }
+            try s.writeUnit(':');
+            if (s.gap.len > 0) try s.writeUnit(' ');
+            if (try s.writeValue(Value.fromObject(obj), val, key_val)) {
+                wrote.* = true;
+            } else {
+                s.out.items.len = mark_pos;
+            }
+        }
+    }
+
+    inline fn needsEscape(u: u16) bool {
+        return u < 0x20 or u == '"' or u == '\\' or (u >= 0xD800 and u <= 0xDFFF);
+    }
+
     fn writeString(s: *Stringifier, units: []const u16) Error!void {
-        try s.writeUnit('"');
+        // Fast scan for clean runs using 8-lane SIMD when length >= 8.
+        const V = @Vector(8, u16);
+        const v_ctrl: V = @splat(0x20);
+        const v_quote: V = @splat('"');
+        const v_slash: V = @splat('\\');
+        const v_surr_mask: V = @splat(0xF800);
+        const v_surr_val: V = @splat(0xD800);
+
         var i: usize = 0;
-        while (i < units.len) : (i += 1) {
+        while (i + 8 <= units.len) : (i += 8) {
+            const chunk: V = units[i..][0..8].*;
+            const b1: @Vector(8, u1) = @bitCast(chunk < v_ctrl);
+            const b2: @Vector(8, u1) = @bitCast(chunk == v_quote);
+            const b3: @Vector(8, u1) = @bitCast(chunk == v_slash);
+            const b4: @Vector(8, u1) = @bitCast((chunk & v_surr_mask) == v_surr_val);
+            if (@reduce(.Or, b1 | b2 | b3 | b4) != 0) break;
+        }
+        while (i < units.len and !needsEscape(units[i])) : (i += 1) {}
+
+        if (i == units.len) {
+            // Entire string is clean — single capacity check + bulk copy.
+            if (s.out.items.len + units.len + 2 > s.rt.limits.max_string_length) return s.rt.limit(.string_length);
+            try s.out.ensureUnusedCapacity(s.rt.gpa, units.len + 2);
+            s.out.appendAssumeCapacity('"');
+            s.out.appendSliceAssumeCapacity(units);
+            s.out.appendAssumeCapacity('"');
+            return;
+        }
+
+        try s.writeUnit('"');
+        if (i > 0) try s.writeUnits(units[0..i]);
+        while (i < units.len) {
             const u = units[i];
             switch (u) {
-                '"' => try s.writeAscii("\\\""),
-                '\\' => try s.writeAscii("\\\\"),
-                0x08 => try s.writeAscii("\\b"),
-                0x0C => try s.writeAscii("\\f"),
-                0x0A => try s.writeAscii("\\n"),
-                0x0D => try s.writeAscii("\\r"),
-                0x09 => try s.writeAscii("\\t"),
-                0x00...0x07, 0x0B, 0x0E...0x1F => try s.writeUnicodeEscape(u),
+                '"' => {
+                    try s.writeAscii("\\\"");
+                    i += 1;
+                },
+                '\\' => {
+                    try s.writeAscii("\\\\");
+                    i += 1;
+                },
+                0x08 => {
+                    try s.writeAscii("\\b");
+                    i += 1;
+                },
+                0x0C => {
+                    try s.writeAscii("\\f");
+                    i += 1;
+                },
+                0x0A => {
+                    try s.writeAscii("\\n");
+                    i += 1;
+                },
+                0x0D => {
+                    try s.writeAscii("\\r");
+                    i += 1;
+                },
+                0x09 => {
+                    try s.writeAscii("\\t");
+                    i += 1;
+                },
+                0x00...0x07, 0x0B, 0x0E...0x1F => {
+                    try s.writeUnicodeEscape(u);
+                    i += 1;
+                },
                 0xD800...0xDBFF => {
                     if (i + 1 < units.len and units[i + 1] >= 0xDC00 and units[i + 1] <= 0xDFFF) {
                         try s.writeUnit(u);
                         try s.writeUnit(units[i + 1]);
-                        i += 1;
+                        i += 2;
                     } else {
                         try s.writeUnicodeEscape(u);
+                        i += 1;
                     }
                 },
-                0xDC00...0xDFFF => try s.writeUnicodeEscape(u),
-                else => try s.writeUnit(u),
+                0xDC00...0xDFFF => {
+                    try s.writeUnicodeEscape(u);
+                    i += 1;
+                },
+                else => {
+                    const run_start = i;
+                    i += 1;
+                    while (i < units.len and !needsEscape(units[i])) : (i += 1) {}
+                    try s.writeUnits(units[run_start..i]);
+                },
             }
         }
         try s.writeUnit('"');

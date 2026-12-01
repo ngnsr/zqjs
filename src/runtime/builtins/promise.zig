@@ -1177,7 +1177,7 @@ pub fn settlePromiseFromJob(rt: *Runtime, p_obj: *Object, is_rejected: bool, val
             pr.reactions_data = .{ .none = {} };
         },
         .single_js => {
-            const j = pr.reactions_data.single_js;
+            const j = pr.reactions_data.single_js.*;
             const cb = if (is_rejected) j.on_rejected else j.on_fulfilled;
             const is_adopt = !cb.isFunction();
             rt.microtasks.appendAssumeCapacity(.{
@@ -1187,8 +1187,7 @@ pub fn settlePromiseFromJob(rt: *Runtime, p_obj: *Object, is_rejected: bool, val
                 .arg = val,
                 .adopt_rejected = is_rejected,
             });
-            pr.reactions_tag = .empty;
-            pr.reactions_data = .{ .none = {} };
+            pr.deinitReactions(rt.heap.allocator());
         },
         .many => {
             for (pr.reactions_data.many.items) |rx| {

@@ -206,14 +206,14 @@ fn thisMap(rt: *Runtime, this: Value, name: []const u8) Error!*Object {
 
 fn mapGet(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const m = try thisMap(rt, this, "get");
-    return tableGet(&m.kind.map, common.arg(args, 0)) orelse .undefined;
+    return tableGet(m.kind.map, common.arg(args, 0)) orelse .undefined;
 }
 
 fn mapSet(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const m = try thisMap(rt, this, "set");
     const k_in = common.arg(args, 0);
     const v = common.arg(args, 1);
-    const t = &m.kind.map;
+    const t = m.kind.map;
     if (k_in.isNumber() and t.entries.items.len < t.entries.capacity and t.index.available > 0) {
         const canon_bits = canonNumberBits(k_in);
         const gop = t.index.getOrPutAssumeCapacityAdapted(canon_bits, NumberLookupContext{ .entries = t.entries.items });
@@ -264,7 +264,7 @@ fn mapGetOrInsertComputed(rt: *Runtime, this: Value, args: []const Value) Error!
 
 fn mapHas(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const m = try thisMap(rt, this, "has");
-    return Value.fromBool(tableHas(&m.kind.map, common.arg(args, 0)));
+    return Value.fromBool(tableHas(m.kind.map, common.arg(args, 0)));
 }
 
 fn mapDelete(rt: *Runtime, this: Value, args: []const Value) Error!Value {
@@ -435,7 +435,7 @@ fn thisSet(rt: *Runtime, this: Value, name: []const u8) Error!*Object {
 fn setAdd(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const s = try thisSet(rt, this, "add");
     const k_in = common.arg(args, 0);
-    const t = &s.kind.set;
+    const t = s.kind.set;
     if (k_in.isNumber() and t.entries.items.len < t.entries.capacity and t.index.available > 0) {
         const canon_bits = canonNumberBits(k_in);
         const gop = t.index.getOrPutAssumeCapacityAdapted(canon_bits, NumberLookupContext{ .entries = t.entries.items });
@@ -453,7 +453,7 @@ fn setAdd(rt: *Runtime, this: Value, args: []const Value) Error!Value {
 
 fn setHas(rt: *Runtime, this: Value, args: []const Value) Error!Value {
     const s = try thisSet(rt, this, "has");
-    return Value.fromBool(tableHas(&s.kind.set, common.arg(args, 0)));
+    return Value.fromBool(tableHas(s.kind.set, common.arg(args, 0)));
 }
 
 fn setDelete(rt: *Runtime, this: Value, args: []const Value) Error!Value {

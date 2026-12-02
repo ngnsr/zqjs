@@ -8,7 +8,7 @@ Designed for host-controlled scripting (games, plugins, tools, sandboxed automat
 
 ## Highlights
 
-- **Faster than QuickJS (`0.76×` geomean over 16 benchmarks, faster on 15 of 16; `0.71×` on 11 micro, `0.87×` on 5 real-world workloads):** Pure bytecode interpreter (no JIT / no RWX) with 8-byte NaN-boxed values, 64-byte frames, Shapes (hidden classes), inline caches, slab-pooled heap allocation, and fused superinstructions.
+- **Faster than QuickJS (`0.73×` geomean over 16 core benchmarks, `0.84×` across all 26 QuickJS-comparable benchmarks; `0.70×` on 11 micro, `0.79×` on 5 real-world workloads):** Pure bytecode interpreter (no JIT / no RWX) with 8-byte NaN-boxed values, 64-byte frames, Shapes (hidden classes), inline caches, slab-pooled heap allocation, and fused superinstructions.
 - **Zero dependencies & compact footprint:** Pure Zig (`0.17.1`), `2.7 MB` stripped `ReleaseFast` CLI (`1.8 MB` `ReleaseSmall`). Embedders (`@import("zqjs")` / `libzqjs.a`) link only the engine.
 - **Modern JavaScript (ES2025 core):** Classes & private fields, closures, generators, `async`/`await`, ES Modules, `BigInt`, `Symbol`, `Proxy`/`Reflect`, `Map`/`Set`/`WeakMap`/`WeakSet`, `ArrayBuffer`/`TypedArray` (incl. `Float16Array`)/`DataView`, `RegExp`, `Date`, `Promise`, `JSON`, `structuredClone`, and ES2026 `Math.sumPrecise` ([LANGUAGE.md](LANGUAGE.md)).
 - **Explicit Compatibility Contract & Test262 Verified:** Unsupported features report `Unsupported(<feature>)` cleanly instead of silently misbehaving. Verified against **39,951 Test262 tests** (**`36,942` PASS** — `94.85%` of all `built-ins` tests, `90.69%` of `language`, **`92.47%`** overall, **`99.45%`** of applicable tests, **0 parse failures / 0 crashes / 0 internal errors / 0 timeouts** — [TEST262.md](TEST262.md)).
@@ -28,38 +28,42 @@ print(fib(20), greet(), box.describe(), Object.keys({ b: 1, a: 2, 1: 3, 0: 4 }))
 
 ## Performance vs QuickJS
 
-CLI-to-CLI end-to-end medians (startup + parse + compile + execute, 11 alternating runs, MacBook Air Apple M4, macOS arm64, Zig `0.17.1` `ReleaseFast`, QuickJS `2026-06-04`; faster engine **bolded** per row; full methodology and raw samples in [bench/suite/baseline-qjs.md](bench/suite/baseline-qjs.md) and [PERF_PLAN.md](PERF_PLAN.md)):
+CLI-to-CLI end-to-end medians (startup + parse + compile + execute, 11 alternating runs, MacBook Air Apple M4, macOS arm64, AC power, Zig `0.17.1` `ReleaseFast`, QuickJS `2026-06-04`; faster engine **bolded** per row; full methodology and raw samples in [bench/suite/baseline-qjs.md](bench/suite/baseline-qjs.md) and [PERF_PLAN.md](PERF_PLAN.md)):
 
 | Benchmark | ZQJS med | QuickJS med | Ratio (`zqjs/qjs`) |
 |---|---:|---:|---:|
-| `closures.js` | **45.2 ms** | 120.7 ms | **`0.37×`** (2.7× faster) |
-| `branch_dense.js` | **57.8 ms** | 104.8 ms | **`0.55×`** (45% faster) |
-| `int_loop.js` | **42.1 ms** | 68.0 ms | **`0.62×`** (38% faster) |
-| `float_math.js` | **93.0 ms** | 134.0 ms | **`0.69×`** (31% faster) |
-| `strings.js` | **8.3 ms** | 11.4 ms | **`0.73×`** (27% faster) |
-| `fib.js` | **24.3 ms** | 32.8 ms | **`0.74×`** (26% faster) |
-| `scopes.js` | **26.6 ms** | 34.8 ms | **`0.76×`** (24% faster) |
-| `arrays.js` | **134.1 ms** | 165.5 ms | **`0.81×`** (19% faster) |
-| `objects.js` | **26.3 ms** | 31.9 ms | **`0.83×`** (17% faster) |
-| `global_reads.js` | **22.8 ms** | 24.2 ms | **`0.94×`** (6% faster) |
-| `call_chain.js` | **50.7 ms** | 51.0 ms | **`0.99×`** (parity) |
-| **Geometric mean** | — | — | **`0.71×`** |
+| `closures.js` | **44.2 ms** | 124.4 ms | **`0.36×`** (2.8× faster) |
+| `branch_dense.js` | **56.9 ms** | 105.1 ms | **`0.54×`** (46% faster) |
+| `int_loop.js` | **39.7 ms** | 68.0 ms | **`0.58×`** (42% faster) |
+| `scopes.js` | **23.9 ms** | 35.9 ms | **`0.67×`** (33% faster) |
+| `float_math.js` | **95.0 ms** | 135.4 ms | **`0.70×`** (30% faster) |
+| `fib.js` | **25.2 ms** | 33.8 ms | **`0.74×`** (26% faster) |
+| `strings.js` | **9.3 ms** | 12.0 ms | **`0.78×`** (22% faster) |
+| `arrays.js` | **138.6 ms** | 166.0 ms | **`0.83×`** (17% faster) |
+| `global_reads.js` | **21.8 ms** | 25.4 ms | **`0.86×`** (14% faster) |
+| `objects.js` | **28.6 ms** | 32.7 ms | **`0.88×`** (12% faster) |
+| `call_chain.js` | 53.0 ms | **51.3 ms** | `1.03×` (3% slower) |
+| **Geometric mean** | — | — | **`0.70×`** |
 
-Real-world workloads ([bench/macro/](bench/macro/README.md): schema validation, JSON round-trips, an expression interpreter, a physics loop, template rendering; results checked against QuickJS and Node; raw samples in [bench/macro/baseline-qjs.md](bench/macro/baseline-qjs.md)):
+Real-world workloads ([bench/macro/](bench/macro/README.md): JSON round-trips, an expression interpreter, schema validation, template rendering, a physics loop; results checked against QuickJS and Node; raw samples in [bench/macro/baseline-qjs.md](bench/macro/baseline-qjs.md)):
 
 | Benchmark | ZQJS med | QuickJS med | Ratio (`zqjs/qjs`) |
 |---|---:|---:|---:|
-| `json_roundtrip.js` | **134.3 ms** | 189.7 ms | **`0.71×`** (29% faster) |
-| `expr_eval.js` | **95.1 ms** | 127.9 ms | **`0.74×`** (26% faster) |
-| `schema_validate.js` | **183.8 ms** | 191.3 ms | **`0.96×`** (4% faster) |
-| `template_render.js` | **106.1 ms** | 110.3 ms | **`0.96×`** (4% faster) |
-| `physics_tick.js` | 118.4 ms | **112.7 ms** | `1.05×` (5% slower) |
-| **Geometric mean** | — | — | **`0.87×`** |
+| `json_roundtrip.js` | **95.2 ms** | 191.6 ms | **`0.50×`** (2.0× faster) |
+| `expr_eval.js` | **97.4 ms** | 130.1 ms | **`0.75×`** (25% faster) |
+| `schema_validate.js` | **173.7 ms** | 192.8 ms | **`0.90×`** (10% faster) |
+| `template_render.js` | **100.0 ms** | 111.3 ms | **`0.90×`** (10% faster) |
+| `physics_tick.js` | 115.8 ms | **114.9 ms** | `1.01×` (parity) |
+| **Geometric mean** | — | — | **`0.79×`** |
+
+Classic JS engine benchmarks ([bench/classic/](bench/classic/README.md), raw samples in [bench/classic/baseline-qjs.md](bench/classic/baseline-qjs.md)) and modern-JS holdout workloads ([bench/holdout/](bench/holdout/README.md), raw samples in [bench/holdout/baseline-qjs.md](bench/holdout/baseline-qjs.md)):
+- **Classic (`1.04×` geomean):** `splay.js` **`0.81×`** (`57.1 ms` vs `70.2 ms`), `raytrace.js` **`0.85×`** (`82.2 ms` vs `96.5 ms`), `richards.js` `1.14×`, `deltablue.js` `1.15×`, `crypto_sha256.js` `1.36×`.
+- **Holdout (`1.06×` geomean over 5 QJS-supported workloads):** `async_pipeline.js` **`0.52×`** (`70.6 ms` vs `136.0 ms`), `pathfind_grid.js` `1.12×`, `iter_pipeline.js` `1.16×`, `reactive_proxy.js` `1.18×`, `ecs_classes.js` `1.69×`, plus `binary_codec.js` `73.5 ms` *(QuickJS lacks `TextEncoder`)*.
 
 **C-ABI embedding throughput (`zig build bench-c`):**
-- `js_to_c_native`: **~7.03M calls/s** (~142 ns/call)
-- `host_js_c_js_roundtrip`: **~3.25M round-trips/s** (~308 ns/trip)
-- `frame_loop_3600` (3,600 game frames): **`17.0 µs` p50** / `18.0 µs` p95 per frame, **`23.0 µs`** max GC pause
+- `js_to_c_native`: **~6.95M calls/s** (~144 ns/call)
+- `host_js_c_js_roundtrip`: **~3.39M round-trips/s** (~295 ns/trip)
+- `frame_loop_3600` (3,600 game frames): **`17.0 µs` p50** / `18.0 µs` p95 per frame, `134.6 KB` heap (`17` minor / `1` major GC)
 
 ---
 
@@ -91,7 +95,7 @@ Prebuilt CLI binaries and C embedding archives (`libzqjs.a` / `zqjs.lib` + `incl
 curl -fsSL https://raw.githubusercontent.com/ngnsr/zqjs/main/install.sh | sh
 
 # Optional: pin a version or custom directory
-curl -fsSL https://raw.githubusercontent.com/ngnsr/zqjs/main/install.sh | ZQJS_VERSION=v0.2.1 ZQJS_INSTALL=/usr/local/bin sh
+curl -fsSL https://raw.githubusercontent.com/ngnsr/zqjs/main/install.sh | ZQJS_VERSION=v0.2.2 ZQJS_INSTALL=/usr/local/bin sh
 ```
 
 ## Build from Source
@@ -132,6 +136,8 @@ zig build bench-js -- --gc                       # include 100k/1M-object game G
 zig build bench-c                                # C-ABI embedding benchmarks
 python3 tools/bench_compare.py                   # CLI-to-CLI comparison vs QuickJS (Python 3.10+)
 python3 tools/bench_compare.py --suite macro     # real-world workloads (bench/macro/), also checked against Node
+python3 tools/bench_compare.py --suite classic   # classic JS engine benchmarks (bench/classic/)
+python3 tools/bench_compare.py --suite holdout   # modern-JS holdout workloads (bench/holdout/)
 zig build gc-report                              # detailed GC pause & allocation-rate report
 
 # Examples

@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/ngnsr/zqjs/main/install.sh | sh
 #
 # Environment variables:
-#   ZQJS_VERSION  Release tag to install (e.g. v0.2.1). Defaults to latest release.
+#   ZQJS_VERSION  Release tag to install (e.g. v0.2.2). Defaults to latest release.
 #   ZQJS_INSTALL  Destination directory. Defaults to $HOME/.local/bin.
 
 set -eu
